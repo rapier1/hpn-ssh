@@ -48,12 +48,11 @@
 
 #include "sftp.h"
 #include "sftp-common.h"
-#include "sftp-hpn-server.h"
-#include "sftp-server-internal.h"	/* the helpers exported to HPN */
-#include "sftp-hpn-bundle-server.h"	/* HPN_EXT_BUNDLE_* + bundle dispatch */
-#include "sftp-hpn-tree.h"		/* tree walk extension names */
-#include "sftp-hpn-tree-server.h"	/* tree walk handlers */
-
+#include "sftp-hpn-server.h"	/* HPN: hash, fs-info and layout handlers */
+#include "sftp-server-internal.h"	/* HPN: the helpers exported to HPN */
+#include "sftp-hpn-bundle-server.h"	/* HPN: bundle names and handlers */
+#include "sftp-hpn-tree.h"	/* HPN: tree walk extension names */
+#include "sftp-hpn-tree-server.h"	/* HPN: tree walk handlers */
 
 char *sftp_realpath(const char *, char *); /* sftp-realpath.c */
 
@@ -79,38 +78,6 @@ static int init_done;
 
 /* Disable writes */
 static int readonly;
-
-/*
- * HPN: operator's per-user parallel-worker cap (HPNMaxConcurrentWorkers),
- * passed in by sshd on the command line (-W) so process_init can advertise
- * it to the client as hpn-max-workers@hpnssh.org.  0 = no cap.  Delivered
- * via argv rather than an environment variable so a user cannot override it
- * (e.g. through PermitUserEnvironment).
- */
-static int hpn_max_concurrent_workers;
-
-/*
- * HPN: operator's bundle-path master toggle (HPNUseBundle, -B) and the
- * server-side writer-pool toggle (HPNWriterPool, -O), handed in by sshd on
- * the command line for the same reason as -W (argv, not env, so a user
- * cannot override them via PermitUserEnvironment).  Default on (1) when no
- * flag is given.  Accessors let the bundle module (a separate translation
- * unit) read the parsed values without touching these statics.
- */
-static int hpn_use_bundle = 1;
-static int hpn_writer_pool = 1;
-
-int
-sftp_server_hpn_use_bundle(void)
-{
-	return hpn_use_bundle;
-}
-
-int
-sftp_server_hpn_writer_pool(void)
-{
-	return hpn_writer_pool;
-}
 
 /* Requests that are allowed/denied */
 static char *request_allowlist, *request_denylist;
@@ -154,7 +121,7 @@ static void process_extended_expand(uint32_t id);
 static void process_extended_copy_data(uint32_t id);
 static void process_extended_home_directory(uint32_t id);
 static void process_extended_get_users_groups_by_id(uint32_t id);
-static void process_extended_hpn_bundle_cap(uint32_t id);
+static void process_extended_hpn_bundle_cap(uint32_t id);	/* HPN */
 static void process_extended(uint32_t id);
 
 struct sftp_handler {
@@ -205,6 +172,7 @@ static const struct sftp_handler extended_handlers[] = {
 	    process_extended_home_directory, 0 },
 	{ "users-groups-by-id", "users-groups-by-id@openssh.com", 0,
 	    process_extended_get_users_groups_by_id, 0 },
+	/* HPN: the HPN-SSH extensions */
 	{ "hpn-check-file", HPN_EXT_CHECK_FILE, 0,
 	    process_hpn_check_file, 0 },
 	{ "sftp-hash-range", HPN_EXT_HASH_RANGE, 0,
@@ -226,6 +194,39 @@ static const struct sftp_handler extended_handlers[] = {
 	{ NULL, NULL, 0, NULL, 0 }
 };
 
+/* HPN-SSH additions.
+ *
+ * The file-scope variables and accessors in this block are HPN-specific
+ * with no upstream counterpart. They are collected here so the upstream
+ * declarations above keep their original order and OpenSSH merges do
+ * not collide with HPN code. */
+
+/* HPN: the operator's per-user worker cap (HPNMaxConcurrentWorkers), 0
+ * for none. sshd passes it with -W, and process_init advertises it as
+ * hpn-max-workers@hpnssh.org. It comes on the command line, not in the
+ * environment, so a user cannot override it with PermitUserEnvironment. */
+static int hpn_max_concurrent_workers;
+
+/* HPN: the operator's bundle switch (HPNUseBundle, -B) and server
+ * writer-pool switch (HPNWriterPool, -O). Both are on unless sshd passes
+ * them off, on the command line for the same reason as -W. */
+static int hpn_use_bundle = 1;
+static int hpn_writer_pool = 1;
+
+/* HPN: HPNUseBundle, for process_init and the bundle module */
+int
+sftp_server_hpn_use_bundle(void)
+{
+	return hpn_use_bundle;
+}
+
+/* HPN: HPNWriterPool, for the bundle module */
+int
+sftp_server_hpn_writer_pool(void)
+{
+	return hpn_writer_pool;
+}
+
 static const struct sftp_handler *
 extended_handler_byname(const char *name)
 {
@@ -238,23 +239,17 @@ extended_handler_byname(const char *name)
 	return NULL;
 }
 
-/*
- * The request name(s) that policy (-p allowlist / -P denylist) matches for
- * handler h.  The HPN hashing, layout, and filesystem-info extensions perform
- * read-, write-, or query-class operations under their own names, so a policy
- * written against the standard op (read / write / statvfs) would otherwise
- * miss them.  Map each to its equivalent op class so -P read / -P write /
- * -P statvfs (or a matching -p allowlist) covers it, closing the gap where it
- * would slip past the policy.  Each is still matched by its own name too, so
- * it can be named explicitly.  An admin who denies read/write/statvfs thereby
- * also loses server-side hashing / layout / fs-info - their responsibility,
- * by design.
+/* HPN: the request names that -p and -P match for handler h. The HPN
+ * hashing, layout, fs-info and tree-walk extensions do read, write,
+ * statvfs or directory-listing work under their own names. Each maps to
+ * that standard op as well, so a policy written for read, write, statvfs,
+ * opendir or readdir covers it. Each still matches its own name too. An
+ * admin who denies the standard op also loses the extension.
  *
- * The bundle DATA handlers (hpn-bundle-open/-fetch) are deliberately NOT
- * mapped here: their bulk data already rides FXP_READ/FXP_WRITE, so the
- * policy already enforces it, and they must stay advertised so the client
- * attempts them and the policy-denied fast-abort can fire.
- */
+ * The bundle data handlers are not mapped. Their bulk data rides
+ * SSH2_FXP_READ and SSH2_FXP_WRITE, which the policy already covers, and
+ * they stay advertised so the client tries them and gets the fast
+ * policy-denied abort. */
 static const char *
 request_policy_names(const struct sftp_handler *h)
 {
@@ -266,8 +261,6 @@ request_policy_names(const struct sftp_handler *h)
 		return "hpn-file-layout,write";
 	if (strcmp(h->name, "hpn-fs-info") == 0)
 		return "hpn-fs-info,statvfs";
-	/* The chunked tree walk lists directories, so a policy on the
-	 * standard listing ops covers it. */
 	if (strcmp(h->name, "hpn-dtree-open") == 0)
 		return "hpn-dtree-open,opendir";
 	if (strcmp(h->name, "hpn-dtree-read") == 0)
@@ -278,7 +271,7 @@ request_policy_names(const struct sftp_handler *h)
 static int
 request_permitted(const struct sftp_handler *h)
 {
-	const char *names = request_policy_names(h);
+	const char *names = request_policy_names(h);	/* HPN */
 	char *result;
 
 	if (readonly && h->does_write) {
@@ -448,7 +441,7 @@ handle_new(int use, const char *name, int fd, int flags, DIR *dirp)
 	handles[i].flags = flags;
 	handles[i].name = xstrdup(name);
 	handles[i].bytes_read = handles[i].bytes_write = 0;
-	handles[i].hpn_opaque = NULL;
+	handles[i].hpn_opaque = NULL;	/* HPN */
 
 	return i;
 }
@@ -459,9 +452,9 @@ handle_is_ok(int i, int type)
 	return i >= 0 && (u_int)i < num_handles && handles[i].use == type;
 }
 
-/* HPN handle slots, called from the HPN server modules. A bundle or
- * tree handle carries only the module's opaque state, no fd or DIR. The
- * per-kind wrappers keep the table's internals here. */
+/* HPN: handle slots for the HPN server modules. A bundle or tree handle
+ * carries only the module's opaque state, with no fd or DIR. The per-kind
+ * wrappers below keep the table's internals in this file. */
 static int
 handle_new_hpn(int use, const char *name, void *opaque)
 {
@@ -561,7 +554,7 @@ handle_from_string(const u_char *handle, u_int hlen)
 	val = get_u32(handle);
 	if (handle_is_ok(val, HANDLE_FILE) ||
 	    handle_is_ok(val, HANDLE_DIR) ||
-	    handle_is_ok(val, HANDLE_BUNDLE) ||
+	    handle_is_ok(val, HANDLE_BUNDLE) ||	/* HPN */
 	    handle_is_ok(val, HANDLE_TREE))
 		return val;
 	return -1;
@@ -572,7 +565,7 @@ handle_to_name(int handle)
 {
 	if (handle_is_ok(handle, HANDLE_DIR)||
 	    handle_is_ok(handle, HANDLE_FILE) ||
-	    handle_is_ok(handle, HANDLE_BUNDLE) ||
+	    handle_is_ok(handle, HANDLE_BUNDLE) ||	/* HPN */
 	    handle_is_ok(handle, HANDLE_TREE))
 		return handles[handle].name;
 	return NULL;
@@ -911,36 +904,28 @@ process_init(void)
 	compose_extension(msg, "copy-data", "1");
 	compose_extension(msg, "home-directory", "1");
 	compose_extension(msg, "users-groups-by-id@openssh.com", "1");
+	/* HPN: the HPN-SSH extensions */
 	compose_extension(msg, HPN_EXT_CHECK_FILE, "1");
 	compose_extension(msg, HPN_EXT_HASH_RANGE, "1");
 	compose_extension(msg, HPN_EXT_FS_INFO, "1");
-	/* The read-only tree walk, advertised unconditionally like fs-info.
-	 * There is no operator toggle, since it exposes nothing readdir
-	 * does not. */
+	/* The tree walk has no operator switch, since it exposes nothing
+	 * readdir does not. */
 	compose_extension(msg, HPN_EXT_DTREE_OPEN, "1");
 	compose_extension(msg, HPN_EXT_DTREE_READ, "1");
-	/* Gate hpn-bundle / hpn-bundle-fetch on the operator-controlled
-	 * master toggle (sshd_config: HPNUseBundle).  When disabled, the
-	 * extensions don't show up in SSH_FXP_VERSION at all - clients
-	 * see no advertisement and use the per-file path.  Dispatchers
-	 * also refuse the ops defensively in case a client somehow tries. */
+	/* HPNUseBundle gates hpn-bundle and hpn-bundle-fetch. When it is
+	 * off they are not advertised, and clients use the per-file path.
+	 * Their handlers refuse the ops as well. */
 	if (sftp_server_hpn_use_bundle()) {
 		compose_extension(msg, HPN_EXT_BUNDLE, "1");
 		compose_extension(msg, HPN_EXT_BUNDLE_FETCH, "1");
 	}
 	compose_extension(msg, HPN_EXT_FILE_LAYOUT, "1");
 
-	/*
-	 * HPN: advertise the operator's per-user parallel-worker cap so the
-	 * client orchestrator can self-limit -j.  The value is the resolved
-	 * sshd_config HPNMaxConcurrentWorkers, handed to this process by sshd
-	 * on the command line (-W, see hpn_max_concurrent_workers; 0 = no cap;
-	 * a standalone server with no -W defaults to 0).  This is an advisory
-	 * advertisement, not a request type, so it is emitted as a plain
-	 * name/value pair rather than via compose_extension (which requires a
-	 * request handler).  A stock OpenSSH server never sends this, which the
-	 * client reads as "no policy" and applies its own conservative default.
-	 */
+	/* HPN: advertise the operator's per-user worker cap
+	 * (HPNMaxConcurrentWorkers from -W, 0 for none) so a -j client limits
+	 * itself. It is a plain name and value, not a request, so
+	 * compose_extension, which needs a handler, does not apply. A stock
+	 * server never sends it, and the client then uses its own default. */
 	{
 		char capbuf[16];
 
@@ -1006,7 +991,7 @@ process_close(uint32_t id)
 		fatal_fr(r, "parse");
 
 	debug3("request %u: close handle %u", id, handle);
-	/* HPN handles (bundle, tree) close through their own modules. */
+	/* HPN: bundle and tree handles close through their own modules */
 	if (sftp_hpn_server_close_handle(handle, &status)) {
 		send_status(id, status);
 		return;
@@ -1034,10 +1019,11 @@ process_read(uint32_t id)
 	debug("request %u: read \"%s\" (handle %d) off %llu len %u",
 	    id, handle_to_name(handle), handle, (unsigned long long)off, len);
 
-	/* READs on a fetch-mode bundle handle return bytes from the
-	 * pre-packed bundle stream rather than an OS file descriptor. */
+	/* HPN: a READ on a fetch-mode bundle handle returns bytes of the
+	 * packed bundle stream, not of a file */
 	if (handle_is_bundle(handle)) {
 		size_t got = 0;
+
 		if (len > SFTP_MAX_READ_LENGTH)
 			len = SFTP_MAX_READ_LENGTH;
 		if (len > buflen) {
@@ -1109,8 +1095,8 @@ process_write(uint32_t id)
 	debug("request %u: write \"%s\" (handle %d) off %llu len %zu",
 	    id, handle_to_name(handle), handle, (unsigned long long)off, len);
 
-	/* Bundle handles feed the WRITE payload to the bundle parser, which
-	 * extracts the entries as they arrive. */
+	/* HPN: a bundle handle feeds the WRITE payload to the bundle
+	 * parser, which extracts the entries as they arrive */
 	if (handle_is_bundle(handle)) {
 		status = sftp_hpn_server_bundle_write(handle, off, data, len);
 		send_status(id, status);
@@ -2054,10 +2040,10 @@ process_extended_get_users_groups_by_id(uint32_t id)
 	sshbuf_free(msg);
 }
 
-/* Capability-only advertisement.  Clients never send a request
- * named hpn-bundle@hpnssh.org - they send hpn-bundle-open instead.  This
- * stub exists so compose_extension's handler-lookup-or-fatal can find a
- * registration when advertising the capability in process_init(). */
+/* HPN: the handler for hpn-bundle@hpnssh.org, which only advertises
+ * bundled uploads. compose_extension needs a registered handler to
+ * advertise it, and does_write keeps it off a read-only server. A client
+ * sends hpn-bundle-open instead, so a request here is refused. */
 static void
 process_extended_hpn_bundle_cap(uint32_t id)
 {
@@ -2081,7 +2067,7 @@ process_extended(uint32_t id)
 	} else {
 		if (!request_permitted(exthand))
 			send_status_errmsg(id, SSH2_FX_PERMISSION_DENIED,
-			    HPN_POLICY_DENIED_TAG);	/* HPN: class-denial tag */
+			    HPN_POLICY_DENIED_TAG);	/* HPN */
 		else
 			exthand->handler(id);
 	}
@@ -2184,8 +2170,7 @@ sftp_server_usage(void)
 	extern char *__progname;
 
 	fprintf(stderr,
-	    "usage: %s [-ehR]\n"
-	    "\t[-d start_directory] [-f log_facility] "
+	    "usage: %s [-ehR] [-d start_directory] [-f log_facility] "
 	    "[-l log_level]\n\t[-P denied_requests] "
 	    "[-p allowed_requests] [-u umask]\n"
 	    "       %s -Q protocol_feature\n",
@@ -2214,9 +2199,10 @@ sftp_server_main(int argc, char **argv, struct passwd *user_pw)
 	    "d:f:l:P:p:Q:u:W:B:O:cehR")) != -1) {
 		switch (ch) {
 		case 'W': {
-			/* HPN: per-user parallel-worker cap from sshd (see the
-			 * hpn_max_concurrent_workers global).  0 = no cap. */
+			/* HPN: the per-user worker cap from sshd, 0 for
+			 * none */
 			const char *werr = NULL;
+
 			hpn_max_concurrent_workers =
 			    (int)strtonum(optarg, 0, 1000000, &werr);
 			if (werr != NULL) {
@@ -2227,14 +2213,14 @@ sftp_server_main(int argc, char **argv, struct passwd *user_pw)
 			break;
 		}
 		case 'B':
-			/* HPN: bundle-path master toggle (sshd_config
-			 * HPNUseBundle) from sshd; 0/no = off, else on. */
+			/* HPN: HPNUseBundle from sshd. 0 or no turns it off,
+			 * anything else on. */
 			hpn_use_bundle = (strcmp(optarg, "0") == 0 ||
 			    strcmp(optarg, "no") == 0) ? 0 : 1;
 			break;
 		case 'O':
-			/* HPN: server writer-pool toggle (sshd_config
-			 * HPNWriterPool) from sshd; 0/no = off, else on. */
+			/* HPN: HPNWriterPool from sshd. 0 or no turns it off,
+			 * anything else on. */
 			hpn_writer_pool = (strcmp(optarg, "0") == 0 ||
 			    strcmp(optarg, "no") == 0) ? 0 : 1;
 			break;
