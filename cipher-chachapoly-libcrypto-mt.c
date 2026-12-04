@@ -536,6 +536,12 @@ int
 chachapoly_crypt_mt(struct chachapoly_ctx_mt *ctx_mt, u_int seqnr, u_char *dest,
     const u_char *src, u_int len, u_int aadlen, u_int authlen, int do_encrypt)
 {
+	/* The keystreams are pregenerated at a fixed size, so this cipher
+	 * cannot service a packet larger than one of them. Refuse rather
+	 * than read past the end of ks->headerStream or ks->mainStream. */
+	if (aadlen > CHACHA_BLOCKLEN || len > KEYSTREAMLEN)
+		return SSH_ERR_INVALID_ARGUMENT;
+
 #ifdef SAFETY
 	if (ctx_mt->mainpid != getpid()) { /* we're a fork */
 		/*
