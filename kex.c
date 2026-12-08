@@ -789,16 +789,12 @@ patch_list(char * orig)
 		free(match);
 		match = match_list(ccpstr, orig, NULL);
 		if (match == NULL) { /* CC20-Serial NOT found in the list */
-			/*
-			 * Splice serial CC20 in immediately after the MT token,
-			 * keeping MT first for the first-match preference.  Locate
-			 * the MT token's REAL position in orig: match_list's `next`
-			 * output is an offset into its CLIENT arg (here the lone MT
-			 * token), always strlen(ccpmtstr) - not the token's position
-			 * in orig - which corrupted the list whenever MT was not the
-			 * first entry.  match_list already confirmed MT is a token,
-			 * so strstr cannot return NULL and lands on the real token.
-			 */
+			/* Splice serial CC20 in right after the MT token, so MT
+			 * stays first for the first-match preference. strstr
+			 * finds the token's position in orig, because the next
+			 * output of match_list is an offset into its client
+			 * argument instead. match_list has already confirmed
+			 * that the token is there. */
 			char *mt = strstr(orig, ccpmtstr);
 			size_t off = (size_t)(mt - orig) + strlen(ccpmtstr);
 			adj = xreallocarray(adj,
@@ -1050,11 +1046,10 @@ kex_choose_conf(struct ssh *ssh, uint32_t seq)
 	}
 
 	if (!kex->server) {
-		/*
-		 * Record whether the server offered the none cipher/MAC
-		 * (HPN NoneEnabled/NoneMacEnabled) so the client can refuse
-		 * a none request up front rather than desyncing a rekey.
-		 */
+		/* HPN: record whether the server offered the none cipher and
+		 * the none MAC (NoneEnabled, NoneMacEnabled), so the client
+		 * can refuse a none request up front instead of desyncing a
+		 * rekey. */
 		char *m;
 
 		m = match_list("none", sprop[PROPOSAL_ENC_ALGS_STOC], NULL);
