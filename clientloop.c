@@ -2739,6 +2739,7 @@ client_process_request_metrics (struct ssh *ssh, int type, u_int32_t seq, void *
 	size_t tcpi_len, len = 0;
 	binn *metricsobj = NULL;
 	int r, kernel_version = 0;
+	int binn_type, binn_len;
 
 	time(&now);
 	info = localtime(&now);
@@ -2781,10 +2782,27 @@ client_process_request_metrics (struct ssh *ssh, int type, u_int32_t seq, void *
 	/* read the entire packet string into blob
 	 * blob has to be a const uchar as that's what string_direct expects
 	 * we cast it as a void for the binn functions */
-	sshpkt_get_string_direct(ssh, &blob, &len);
-	if (len == 0) {
+	if ((r = sshpkt_get_string_direct(ssh, &blob, &len)) != 0) {
+		error_fr(r, "parse remote metrics data");
+		fclose(remfptr);
+		goto localonly;
+	}
+	if (len == 0 || len > INT_MAX) {
 		/* received no data. which is weird */
 		error("Received no remote metrics data. Continuing.");
+		fclose(remfptr);
+		goto localonly;
+	}
+
+	/* the blob comes off the wire so the container has to be checked
+	 * against the length we actually received. the binn_object_* readers
+	 * take no length and trust the size recorded in the blob header. */
+	binn_type = BINN_OBJECT;
+	binn_len = (int)len;
+	if (binn_is_valid_ex(blob, &binn_type, NULL, &binn_len) == FALSE) {
+		error("Received malformed remote metrics data. Continuing.");
+		fclose(remfptr);
+		goto localonly;
 	}
 
 	/* get the kernel version printing the header */
