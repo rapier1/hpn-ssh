@@ -150,17 +150,13 @@ cipher_alg_list(char sep, int auth_only)
 	return ret;
 }
 
-/*
- * HPN: zstd@hpnssh.org is always appended when built in - it only
- * activates when the peer asks for it, so there is nothing for an
- * admin to disable (matching how zlib@openssh.com is always offered
- * on the server side).  A client that REQUIRES zstd (-z) does not use
- * this list; it proposes "zstd@hpnssh.org" alone so a peer without
- * support fails the KEX cleanly instead of silently degrading.
- */
 const char *
 compression_alg_list(int compression)
 {
+	/* HPN: zstd@hpnssh.org is listed whenever it is built in, after
+	 * zlib@openssh.com. A client that requires zstd (-z) does not use
+	 * this list. It sends hpn_zstd_client_proposal instead, so a peer
+	 * without zstd fails the KEX rather than falling back. */
 #if defined(WITH_ZLIB) && defined(HAVE_LIBZSTD)
 	return compression ? "zlib@openssh.com,zstd@hpnssh.org,none" :
 	    "none,zlib@openssh.com,zstd@hpnssh.org";
@@ -305,14 +301,13 @@ ciphers_valid(const char *names)
 	if ((cipher_list = cp = strdup(names)) == NULL)
 		return 0;
 	for ((p = strsep(&cp, CIPHER_SEP)); p && *p != '\0';
-	     (p = strsep(&cp, CIPHER_SEP))) {
-	         c = cipher_by_name(p);
-		 if (c == NULL || ((c->flags & CFLAG_INTERNAL) != 0 &&
-		     (c->flags & CFLAG_NONE) != 0)) {
-			 free(cipher_list);
-			 return 0;
-		 } else
-			 found = 1;
+	    (p = strsep(&cp, CIPHER_SEP))) {
+		c = cipher_by_name(p);
+		if (c == NULL || (c->flags & CFLAG_INTERNAL) != 0) {
+			free(cipher_list);
+			return 0;
+		} else
+			found = 1;
 	}
 	free(cipher_list);
 	return found;
@@ -391,7 +386,7 @@ cipher_init(struct sshcipher_ctx **ccp, const struct sshcipher *cipher,
 	/* the following block is for AES-CTR-MT cipher switching
 	 * if we are using the ctr cipher and we are post-auth then
 	 * start the threaded cipher. If OSSL supports providers (OSSL 3.0+) then
-	 * we load our hpnssh provider. If it doesn't (OSSL < 1.1) then we use the
+	 * we load our hpnssh provider. If it doesn't (OSSL =< 1.1) then we use the
 	 * _meth_new process found in cipher-ctr-mt.c */
 	if (strstr(cc->cipher->name, "ctr") && enable_threads) {
 #ifdef WITH_OPENSSL3
@@ -408,7 +403,7 @@ cipher_init(struct sshcipher_ctx **ccp, const struct sshcipher *cipher,
 		if (aes_mt_provider == NULL) {
 			if (OSSL_PROVIDER_add_builtin(aes_lib, "hpnssh",
 						      OSSL_provider_init) != 1) {
-				fatal("Failed to add HPNSSH provider for AES-CTR");
+				fatal("Failed to add HPN-SSH provider for AES-CTR");
 			}
 			aes_mt_provider = OSSL_PROVIDER_load(aes_lib, "hpnssh");
 			if (aes_mt_provider == NULL) {
@@ -429,9 +424,9 @@ cipher_init(struct sshcipher_ctx **ccp, const struct sshcipher *cipher,
 
 		if (type == NULL) {
 			ERR_print_errors_fp(stderr);
-			fatal("FAILED TO LOAD aes_ctr_mt");
+			fatal("Failed to load aes_ctr_mt");
 		} else {
-			debug("LOADED aes_ctr_mt");
+			debug("Loaded aes_ctr_mt");
 		}
 #else
 		type = (*evp_aes_ctr_mt)(); /* see cipher-ctr-mt.c */
