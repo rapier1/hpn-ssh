@@ -125,9 +125,9 @@ u_int	 ssh_packet_get_protocol_flags(struct ssh *);
 void	 ssh_packet_set_interactive(struct ssh *, int);
 void	 ssh_packet_set_qos(struct ssh *, int, int);
 void     ssh_packet_set_server(struct ssh *);
-void     ssh_packet_set_zstd_level(struct ssh *, int);
-u_int    ssh_packet_get_decomp_ratio_milli(struct ssh *);
-size_t   ssh_packet_input_pending(struct ssh *);
+void     ssh_packet_set_zstd_level(struct ssh *, int);	/* HPN */
+u_int    ssh_packet_get_decomp_ratio_milli(struct ssh *);	/* HPN */
+size_t   ssh_packet_input_pending(struct ssh *);	/* HPN */
 void     ssh_packet_set_authenticated(struct ssh *);
 void     ssh_packet_set_mux(struct ssh *);
 int	 ssh_packet_get_mux(struct ssh *);
@@ -158,8 +158,8 @@ int	 ssh_packet_write_poll(struct ssh *);
 int	 ssh_packet_write_wait(struct ssh *);
 int      ssh_packet_have_data_to_write(struct ssh *);
 int      ssh_packet_not_very_much_data_to_write(struct ssh *);
-void	 ssh_packet_enable_hpn_bulk(struct ssh *);
-size_t	 ssh_packet_bulk_write_limit(struct ssh *);
+void	 ssh_packet_enable_hpn_bulk(struct ssh *);	/* HPN */
+size_t	 ssh_packet_bulk_write_limit(struct ssh *);	/* HPN */
 int	 ssh_packet_interactive_data_to_write(struct ssh *);
 
 int	 ssh_packet_connection_is_on_socket(struct ssh *);

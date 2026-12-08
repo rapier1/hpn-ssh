@@ -169,10 +169,11 @@ struct session_state {
 	int compression_in_failures;
 	int compression_out_failures;
 
-	/* HPN zstd@hpnssh.org streams (hpn-compress.c), NULL until the method
-	 * is negotiated and enabled. A zstd_level of 0 means unset, and the
-	 * module applies its default. The client sets it from -z, and the
-	 * server from the level in the client's proposal. */
+	/* HPN: zstd@hpnssh.org streams (hpn-compress.c), NULL until the
+	 * method is negotiated and enabled. A zstd_level of 0 means unset,
+	 * and start_compression applies HPN_ZSTD_LEVEL_DEFAULT. The client
+	 * sets it from -z, and the server from the level in the client's
+	 * proposal. */
 	struct hpn_zstd_out *zstd_out;
 	struct hpn_zstd_in *zstd_in;
 	int zstd_level;
@@ -776,7 +777,7 @@ ssh_packet_close_internal(struct ssh *ssh, int do_close)
 		}
 	}
 #endif	/* WITH_ZLIB */
-	/* HPN zstd streams: same once-only rule as the zlib state above */
+	/* HPN: zstd streams, same once-only rule as the zlib state above */
 	if (do_close) {
 		hpn_zstd_out_free(&state->zstd_out);
 		hpn_zstd_in_free(&state->zstd_in);
@@ -1004,12 +1005,10 @@ uncompress_buffer(struct ssh *ssh, struct sshbuf *in, struct sshbuf *out)
 }
 #endif	/* WITH_ZLIB */
 
-/*
- * HPN: start the negotiated compressor for one direction.  comp->type
- * chooses zstd (zstd@hpnssh.org) or zlib (zlib@openssh.com); both share
- * the delayed (post-auth) enable path.  Factored out of the two enable
- * sites below so neither carries the zstd-vs-zlib branch inline.
- */
+/* HPN: start the negotiated compressor for one direction. comp->type
+ * chooses zstd (zstd@hpnssh.org) or zlib (zlib@openssh.com). Both start
+ * after authentication, from the two enable sites below:
+ * ssh_set_newkeys and ssh_packet_enable_delayed_compress. */
 static int
 start_compression(struct ssh *ssh, struct sshcomp *comp, int mode)
 {
@@ -1127,6 +1126,8 @@ ssh_set_newkeys(struct ssh *ssh, int mode)
 	/* explicit_bzero(enc->iv,  enc->block_size);
 	   explicit_bzero(enc->key, enc->key_len);
 	   explicit_bzero(mac->key, mac->key_len); */
+	/* HPN: zstd@hpnssh.org is delayed like zlib@openssh.com, and
+	 * start_compression starts whichever was negotiated. */
 	if (((comp->type == COMP_DELAYED ||
 	    comp->type == COMP_ZSTD_DELAYED) &&
 	    state->after_authentication) && comp->enabled == 0) {
@@ -1143,11 +1144,11 @@ ssh_set_newkeys(struct ssh *ssh, int mode)
 
 	/* if we have a custom oRekeyLimit use that. */
 	if (state->rekey_limit) {
-                *max_blocks = MINIMUM(*max_blocks,
-                    state->rekey_limit / enc->block_size);
+		*max_blocks = MINIMUM(*max_blocks,
+		    state->rekey_limit / enc->block_size);
 	}
 
-	/* these lines support the debug */
+	/* HPN: these lines support the debug */
 	strlcpy(blocks_s, "?", sizeof(blocks_s));
 	strlcpy(bytes_s, "?", sizeof(bytes_s));
 	if (*max_blocks * enc->block_size < LLONG_MAX) {
@@ -1298,6 +1299,8 @@ ssh_packet_enable_delayed_compress(struct ssh *ssh)
 		if (state->newkeys[mode] == NULL)
 			continue;
 		comp = &state->newkeys[mode]->comp;
+		/* HPN: zstd@hpnssh.org is delayed like zlib@openssh.com, and
+		 * start_compression starts whichever was negotiated. */
 		if (comp && !comp->enabled &&
 		    (comp->type == COMP_DELAYED ||
 		    comp->type == COMP_ZSTD_DELAYED)) {
@@ -1368,7 +1371,7 @@ ssh_packet_send2_wrapped(struct ssh *ssh)
 		if ((r = sshbuf_consume(state->outgoing_packet, 5)) != 0)
 			goto out;
 		sshbuf_reset(state->compression_buffer);
-		if (comp->type == COMP_ZSTD_DELAYED)
+		if (comp->type == COMP_ZSTD_DELAYED)	/* HPN */
 			r = hpn_zstd_compress(state->zstd_out,
 			    state->outgoing_packet, state->compression_buffer);
 		else
@@ -1921,7 +1924,7 @@ ssh_packet_read_poll2(struct ssh *ssh, u_char *typep, uint32_t *seqnr_p)
 	    sshbuf_len(state->incoming_packet)));
 	if (comp && comp->enabled) {
 		sshbuf_reset(state->compression_buffer);
-		if (comp->type == COMP_ZSTD_DELAYED)
+		if (comp->type == COMP_ZSTD_DELAYED)	/* HPN */
 			r = hpn_zstd_uncompress(state->zstd_in,
 			    state->incoming_packet, state->compression_buffer);
 		else
@@ -2248,12 +2251,19 @@ sshpkt_fatal(struct ssh *ssh, int r, const char *fmt, ...)
 	logdie_f("should have exited");
 }
 
-/* this prints out the final log entry */
+/* HPN: log the server's Throughput line. Only normal ends log it: a close,
+ * timeout, disconnect or reset in sshpkt_vfatal, or the end of
+ * server_loop2. */
 void
-sshpkt_final_log_entry (struct ssh *ssh) {
+sshpkt_final_log_entry(struct ssh *ssh)
+{
 	uint64_t ibytes, obytes;
-	double total_time;
+	double total_time = 0;
 	const char *comp_fields;
+	/* we use this as a default string when start time is 0
+	 * then this is true. If it's greater than 0 then it's replaced
+	 * with real rates */
+	char rates[64] = "tPut_in: N/A;tPut_out: N/A";
 
 	/* packet.c is shared, and a client has no server line to write */
 	if (!ssh->state->server_side)
@@ -2266,22 +2276,18 @@ sshpkt_final_log_entry (struct ssh *ssh) {
 	comp_fields = hpn_zstd_log_fields(ssh->state->zstd_out,
 	    ssh->state->zstd_in, ssh->state->compression_out_started ||
 	    ssh->state->compression_in_started);
-	if (ssh->start_time < 1) {
-		/* this will produce a NaN in the output so don't do that - cjr */
-		total_time = 0;
-		logit("SSH: Server;LType: Throughput;Remote: %s-%d;IN: %llu;OUT: %llu;Duration: %.1f;tPut_in: N/A;tPut_out: N/A%s",
-		    ssh_remote_ipaddr(ssh), ssh_remote_port(ssh),
-		    (unsigned long long)obytes, (unsigned long long)ibytes,
-		    total_time, comp_fields);
-	}
-	else {
+	/* No start time means the connection ended before server_loop2.
+	 * The duration stays 0 and the rates stay N/A. see above */
+	if (ssh->start_time >= 1) {
 		total_time = monotime_double() - ssh->start_time;
-		logit("SSH: Server;LType: Throughput;Remote: %s-%d;IN: %llu;OUT: %llu;Duration: %.1f;tPut_in: %.1f;tPut_out: %.1f%s",
-		    ssh_remote_ipaddr(ssh), ssh_remote_port(ssh),
-		    (unsigned long long)obytes, (unsigned long long)ibytes,
-		    total_time, obytes / total_time, ibytes / total_time,
-		    comp_fields);
+		snprintf(rates, sizeof(rates), "tPut_in: %.1f;tPut_out: %.1f",
+		    obytes / total_time, ibytes / total_time);
 	}
+	logit("SSH: Server;LType: Throughput;Remote: %s-%d;IN: %llu;"
+	    "OUT: %llu;Duration: %.1f;%s%s",
+	    ssh_remote_ipaddr(ssh), ssh_remote_port(ssh),
+	    (unsigned long long)obytes, (unsigned long long)ibytes,
+	    total_time, rates, comp_fields);
 }
 
 /*
@@ -2419,24 +2425,18 @@ ssh_packet_have_data_to_write(struct ssh *ssh)
 int
 ssh_packet_not_very_much_data_to_write(struct ssh *ssh)
 {
-	struct session_state *state = ssh->state;
-	size_t limit = 128 * 1024;
-
-	if (state->interactive_mode)
-		return sshbuf_len(state->output) < 16384;
-
-	if (state->hpn_dynamic_bulk) {
-		u_int32_t sndbuf = 0;
-		socklen_t optlen = sizeof(sndbuf);
-
-		if (getsockopt(state->connection_out, SOL_SOCKET,
-		    SO_SNDBUF, &sndbuf, &optlen) == 0 && sndbuf > limit)
-			limit = sndbuf;
-	}
-
-	return sshbuf_len(state->output) < limit;
+	if (ssh->state->interactive_mode)
+		return sshbuf_len(ssh->state->output) < 16384;
+	else
+		return sshbuf_len(ssh->state->output) <
+		    ssh_packet_bulk_write_limit(ssh);	/* HPN */
 }
 
+/* HPN: the output buffer level below which bulk channel data is still
+ * queued. It is 128 KB, or SO_SNDBUF when that is larger and
+ * ssh_packet_enable_hpn_bulk has run. The kernel grows SO_SNDBUF as the
+ * connection runs (tcp_wmem on Linux), so it is read on every call. A
+ * pipe, as with ProxyCommand, has no SO_SNDBUF and keeps 128 KB. */
 size_t
 ssh_packet_bulk_write_limit(struct ssh *ssh)
 {
@@ -2444,16 +2444,19 @@ ssh_packet_bulk_write_limit(struct ssh *ssh)
 	size_t limit = 128 * 1024;
 
 	if (state->hpn_dynamic_bulk) {
-		u_int32_t sndbuf = 0;
+		int sndbuf = 0;
 		socklen_t optlen = sizeof(sndbuf);
 
 		if (getsockopt(state->connection_out, SOL_SOCKET,
-		    SO_SNDBUF, &sndbuf, &optlen) == 0 && sndbuf > limit)
-			limit = sndbuf;
+		    SO_SNDBUF, &sndbuf, &optlen) == 0 && sndbuf > 0 &&
+		    (size_t)sndbuf > limit)
+			limit = (size_t)sndbuf;
 	}
 	return limit;
 }
 
+/* HPN: let the bulk write limit follow SO_SNDBUF. ssh.c and serverloop.c
+ * call it when they enable the dynamic window. */
 void
 ssh_packet_enable_hpn_bulk(struct ssh *ssh)
 {
@@ -2578,7 +2581,8 @@ ssh_packet_set_server(struct ssh *ssh)
 
 /* HPN: set the zstd compression level. The client sets it from -z, and the
  * server from the level in the client's proposal, so both directions use
- * the client's level. 0 means the module default. */
+ * the client's level. A level of 0 means unset, and start_compression
+ * applies HPN_ZSTD_LEVEL_DEFAULT. */
 void
 ssh_packet_set_zstd_level(struct ssh *ssh, int level)
 {
@@ -2595,7 +2599,9 @@ ssh_packet_get_decomp_ratio_milli(struct ssh *ssh)
 
 /* HPN: bytes that have arrived and not yet been processed: what is left
  * in the input buffer plus what the kernel holds unread on the socket.
- * Only the input buffer counts where FIONREAD is not available. */
+ * Only the input buffer counts where FIONREAD is not available.
+ * channel_output_reserve sizes a channel's output buffer from it, so a
+ * burst after loss recovery grows the buffer once. */
 size_t
 ssh_packet_input_pending(struct ssh *ssh)
 {
