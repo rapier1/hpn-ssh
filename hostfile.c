@@ -55,7 +55,7 @@
 #include "match.h"
 #include "sshkey.h"
 #include "hostfile.h"
-#include "hostfile-internal.h"
+#include "hostfile-internal.h"	/* HPN: format_host_entry for hpn3scp */
 #include "log.h"
 #include "misc.h"
 #include "pathnames.h"

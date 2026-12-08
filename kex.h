@@ -62,8 +62,8 @@
 
 #define COMP_NONE	0
 #define COMP_DELAYED	2
-#define COMP_ZSTD_DELAYED 3	/* HPN zstd@hpnssh.org: zlib@openssh.com
-				 * delayed semantics, zstd algorithm */
+/* HPN: zstd@hpnssh.org, delayed like zlib@openssh.com */
+#define COMP_ZSTD_DELAYED	3
 
 #define CURVE25519_SIZE 32
 
@@ -157,8 +157,8 @@ struct kex {
 	int	ext_info_s;
 	int	kex_strict;
 	int	ext_info_received;
-	int	server_offered_none_cipher;
-	int	server_offered_none_mac;
+	int	server_offered_none_cipher;	/* HPN */
+	int	server_offered_none_mac;	/* HPN */
 	struct sshbuf *my;
 	struct sshbuf *peer;
 	struct sshbuf *client_version;
