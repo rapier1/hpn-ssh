@@ -517,7 +517,7 @@ metrics_write_binn_object(struct tcp_info *data, socklen_t tilen,
 void
 metrics_read_binn_object (void *binnobj, char *output) {
 	int len = 0;
-	int buflen = 2047;	/* paired with the metricsstring malloc in the caller */
+	int buflen = METRICS_STRING_LEN;
 	if (binnobj == NULL) {
 		fprintf(stderr, "Metric polling returned bad data.\n");
 		return;

@@ -38,6 +38,9 @@ typedef struct tcp_info {
 } tcp_info;
 #endif
 
+/* size of the output buffer metrics_read_binn_object fills */
+#define METRICS_STRING_LEN	2048
+
 void metrics_write_binn_object(struct tcp_info *, socklen_t, struct binn_struct *);
 void metrics_read_binn_object(void *, char *);
 void metrics_print_header(FILE *, char *, void *);

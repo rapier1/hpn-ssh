@@ -100,15 +100,18 @@
 #include "match.h"
 #include "ssherr.h"
 #include "hostfile.h"
-#include "metrics.h"
-#include "hpn-congestion-monitor.h"
-#include "hpn-exit-codes.h"
+#include "metrics.h" /* HPN */
+#include "hpn-congestion-monitor.h" /* HPN */
+#include "hpn-exit-codes.h" /* HPN */
 
 /* Permitted RSA signature algorithms for UpdateHostkeys proofs */
 #define HOSTKEY_PROOF_RSA_ALGS	"rsa-sha2-512,rsa-sha2-256"
 
 /* Uncertainty (in percent) of keystroke timing intervals */
 #define SSH_KEYSTROKE_TIMING_FUZZ 10
+
+/* HPN: seconds between worker TCP health polls */
+#define HPN_TCP_HEALTH_INTERVAL	1
 
 extern char *__progname;
 
@@ -148,48 +151,40 @@ static time_t control_persist_exit_time = 0;
 volatile sig_atomic_t quit_pending; /* Set non-zero to quit the loop. */
 static int last_was_cr;		/* Last character was a newline. */
 static int exit_status;		/* Used to store the command exit status. */
-/*
- * Set once we've recorded an HPN transport self-termination code (the
- * reserved 80-89 range) from the server.  See the exit-status handler in
- * client_input_channel_req() for why this lock is needed: the server-side
- * worker monitor sends exit-status(HPN_EXIT_TCP_*) and then tears the
- * channel down, after which the normal session teardown sends a *second*
- * exit-status carrying the subsystem's own code (typically 0).  Without
- * this lock the later 0 overwrites the wedge code (last write wins), so the
- * orchestrator that reaps this worker never learns the real cause.
- */
-static int exit_status_hpn_locked;
 static int connection_in;	/* Connection to server (input). */
 static int connection_out;	/* Connection to server (output). */
-/*
- * HPN parallel-streams worker TCP-health monitor.  Armed only when this
- * ssh is a parallel-streams worker (the orchestrator sets the
- * HPN_PARALLEL_WORKER environment variable); ordinary ssh sessions leave
- * it untouched.  The periodic poll + wedge decision land in a later change.
- */
-static struct hpn_cong_ctx tcp_health;
-static int tcp_health_armed;	/* nonzero once tcp_health is initialised */
-static time_t tcp_health_check_time;	/* monotime deadline for next poll */
-static time_t metrics_check_time;	/* monotime deadline for next metrics poll */
-#define HPN_TCP_HEALTH_INTERVAL 1	/* seconds between health polls */
-
-/*
- * Last TCP-health sample, persisted so cleanup_exit() can report the
- * transport's final TCP state on ANY exit path - including the "silent"
- * closes (remote channel EOF) that print no self-terminate/classifier line.
- * This is the transport-side half of the 2026-06-05 fleet-freeze probe:
- * it tells whether a worker that vanished was wedged (cwnd collapsed) or
- * peer-stalled (receive window pinned) at the moment it died.
- */
-static struct hpn_cong_sample hpn_last_health;
-static int hpn_have_last_health;
-static time_t hpn_last_health_s;
 static int need_rekeying;	/* Set to non-zero if rekeying is requested. */
 static int session_closed;	/* In SSH2: login session closed. */
 static time_t x11_refuse_time;	/* If >0, refuse x11 opens after this time. */
 static time_t server_alive_time;	/* Time to do server_alive_check */
 static int hostkeys_update_complete;
 static int session_setup_complete;
+
+/* HPN: set once exit_status holds a worker self-termination code
+ * (HPN_EXIT_TCP_*, 80-89). The server sends that code and closes the
+ * channel, and session teardown then sends a second exit-status with the
+ * subsystem's own code, usually 0. The lock keeps the first, so the
+ * orchestrator that reaps this worker sees the real cause. */
+static int exit_status_hpn_locked;
+
+/* HPN: the TCP health monitor of a parallel-streams worker. It is armed
+ * only when the orchestrator sets HPN_PARALLEL_WORKER, and is polled
+ * from a poll deadline every HPN_TCP_HEALTH_INTERVAL seconds. */
+static struct hpn_cong_ctx tcp_health;
+static int tcp_health_armed;	/* nonzero once tcp_health is initialised */
+static time_t tcp_health_check_time;	/* monotime deadline for next poll */
+
+/* HPN: the last TCP health sample, kept so cleanup_exit can log the
+ * transport's final TCP state on every exit path, including a remote
+ * channel close that logs nothing else. It shows whether a worker that
+ * died was wedged (cwnd collapsed) or peer-stalled (receive window
+ * pinned). */
+static struct hpn_cong_sample hpn_last_health;
+static int hpn_have_last_health;
+static time_t hpn_last_health_s;	/* monotime of hpn_last_health */
+
+/* HPN: monotime deadline for the next metrics poll */
+static time_t metrics_check_time;
 
 static void client_init_dispatch(struct ssh *ssh);
 int	session_ident = -1;
@@ -223,7 +218,7 @@ TAILQ_HEAD(global_confirms, global_confirm);
 static struct global_confirms global_confirms =
     TAILQ_HEAD_INITIALIZER(global_confirms);
 
-void client_request_metrics(struct ssh *);
+static void client_request_metrics(struct ssh *);
 static void client_request_parallel_worker(struct ssh *);
 
 static void quit_message(const char *fmt, ...)
@@ -533,6 +528,7 @@ schedule_server_alive_check(void)
 		server_alive_time = monotime() + options.server_alive_interval;
 }
 
+/* HPN: set the deadline for the next worker TCP health poll. */
 static void
 schedule_tcp_health_check(void)
 {
@@ -540,21 +536,22 @@ schedule_tcp_health_check(void)
 		tcp_health_check_time = monotime() + HPN_TCP_HEALTH_INTERVAL;
 }
 
-/*
- * Poll the parallel-worker TCP-health monitor.  Driven by a ppoll deadline
- * (schedule_tcp_health_check), NOT by data activity, so it still fires when
- * the connection has wedged and no traffic is flowing.  4a samples and logs
- * only; the wedge classifier + self-termination consume the sample later.
- */
+/* HPN: poll the worker TCP health monitor and act on what it finds. A
+ * wedge, or a peer stall that outlasts the brake, ends this ssh with an
+ * HPN_EXIT_TCP_* code for the orchestrator to reap. A shorter peer stall
+ * and a degraded path are only logged. It runs from a poll deadline, not
+ * from traffic, so it still fires when the connection has stopped. */
 static void
 tcp_health_tick(void)
 {
 	struct hpn_cong_sample h;
+	static int trace = -1;		/* HPN_PARALLEL_TRACE is set */
+	static int ps_waiting = 0;	/* this peer stall has been logged */
 
 	if (!tcp_health_armed)
 		return;
 	if (hpn_cong_poll(&tcp_health, &h) != 0) {
-		/* Settled UNSUPPORTED - stop polling this connection. */
+		/* the monitor settled on UNSUPPORTED */
 		tcp_health_armed = 0;
 		debug_f("HPN: TCP health monitor disabled (unsupported)");
 		return;
@@ -570,64 +567,39 @@ tcp_health_tick(void)
 	hpn_have_last_health = 1;
 	hpn_last_health_s = monotime();
 
-	/*
-	 * ENV-VAR HPN_PARALLEL_TRACE per-second TCP sample (midstream-freeze
-	 * probe).  Promotes the existing 1s poll from debug2 to a captured
-	 * line so each worker transport yields a longitudinal cwnd/rtt/rwnd/
-	 * retrans/notsent/delivery_rate series.  pid correlates with the
-	 * orchestrator's FLEETSAMPLE (which logs each worker's ssh child pid).
-	 */
-	{
-		static int sample_on = -1;
-		if (sample_on < 0)
-			sample_on = (getenv("HPN_PARALLEL_TRACE") != NULL);
-		if (sample_on)
-			logit("HPN TCPSAMPLE pid=%ld t=%.3f cwnd=%u rtt=%uus "
-			    "rcv_space=%u retrans=%llu notsent=%u drate=%llu "
-			    "rto=%u", (long)getpid(), monotime_double(),
-			    h.raw.snd_cwnd, h.raw.rtt, h.raw.rcv_space,
-			    (unsigned long long)h.raw.total_retrans,
-			    h.raw.notsent_bytes,
-			    (unsigned long long)h.raw.delivery_rate,
-			    h.raw.total_rto_time);
-	}
+	/* ENV-VAR HPN_PARALLEL_TRACE logs every sample, which gives each
+	 * worker a per-second cwnd, rtt, rcv_space, retransmit, notsent and
+	 * delivery rate series. The pid matches the worker pid in the
+	 * orchestrator's FLEETSAMPLE lines. */
+	if (trace == -1)
+		trace = getenv("HPN_PARALLEL_TRACE") != NULL;
+	if (trace)
+		logit("HPN TCPSAMPLE pid=%ld t=%.3f cwnd=%u rtt=%uus "
+		    "rcv_space=%u retrans=%llu notsent=%u drate=%llu "
+		    "rto=%u", (long)getpid(), monotime_double(),
+		    h.raw.snd_cwnd, h.raw.rtt, h.raw.rcv_space,
+		    (unsigned long long)h.raw.total_retrans,
+		    h.raw.notsent_bytes,
+		    (unsigned long long)h.raw.delivery_rate,
+		    h.raw.total_rto_time);
 
-	static int ps_waiting = 0;
 	switch (hpn_cong_classify(&tcp_health, &h)) {
 	case HPN_WEDGE_TCP_WEDGE:
-		/* The orchestrator announces this event in plain language
-		 * ("worker N: connection wedged, reconnecting"), so the
-		 * transport-side stats line is developer telemetry - debug
-		 * unless a harness asked for it.  The peer-stall / brake /
-		 * path-degraded cases below stay loud: they have no
-		 * orchestrator-side twin. */
-		if (getenv("HPN_PARALLEL_TRACE") != NULL)
-			logit("HPN: worker TCP connection wedged (cwnd=%u "
-			    "rtt=%uus retrans=%llu) - self-terminating",
-			    h.raw.snd_cwnd, h.raw.rtt,
-			    (unsigned long long)h.raw.total_retrans);
-		else
-			debug("HPN: worker TCP connection wedged (cwnd=%u "
-			    "rtt=%uus retrans=%llu) - self-terminating",
-			    h.raw.snd_cwnd, h.raw.rtt,
-			    (unsigned long long)h.raw.total_retrans);
+		/* the orchestrator tells the user about a wedge, so these
+		 * numbers are for developers and log at debug unless traced */
+		do_log2(trace ? SYSLOG_LEVEL_INFO : SYSLOG_LEVEL_DEBUG1,
+		    "HPN: worker TCP connection wedged (cwnd=%u "
+		    "rtt=%uus retrans=%llu) - self-terminating",
+		    h.raw.snd_cwnd, h.raw.rtt,
+		    (unsigned long long)h.raw.total_retrans);
 		cleanup_exit(HPN_EXIT_TCP_WEDGE);
 		break;
 	case HPN_WEDGE_PEER_STALL:
-		/*
-		 * Peer-stall = the remote isn't draining right now (receive
-		 * window pinned, cwnd healthy) - a transient backend stall
-		 * (e.g. a Lustre write-back flush) that recovers on its own
-		 * when the backend catches up.  Monitor only, do NOT self-
-		 * terminate: killing the worker doesn't make the backend drain
-		 * faster, it just discards a warm cwnd and forces a slow-start
-		 * into the same backend, which re-stalls (the churn storm).
-		 * Validated on br008 (wait vs kill: 5/5 vs 3/5 completion,
-		 * ~3.85x faster).  The wait is bounded: a stall sustained past
-		 * PEER_STALL_BRAKE_SECS becomes PEER_STALL_BRAKE below and we do
-		 * reap.  ps_waiting edge-triggers the log so a long stall doesn't
-		 * spam.
-		 */
+		/* the peer is not draining (receive window pinned, cwnd
+		 * healthy), as during a Lustre write-back flush, and recovers
+		 * by itself. Restarting the worker would discard a warm cwnd
+		 * and slow-start into the same stall, so wait and log once per
+		 * stall. The brake below bounds the wait. */
 		if (!ps_waiting) {
 			logit("HPN: worker peer not draining (receive window "
 			    "pinned) - waiting for the backend to drain");
@@ -635,26 +607,65 @@ tcp_health_tick(void)
 		}
 		break;
 	case HPN_WEDGE_PEER_STALL_BRAKE:
-		/*
-		 * Emergency brake: the peer has pinned our send window for over
-		 * 5 minutes straight.  That is no longer a transient backend
-		 * flush - the far end is wedged.  Self-terminate so the
-		 * orchestrator reaps and respawns onto a fresh session.
-		 */
+		/* the stall has lasted past PEER_STALL_BRAKE_SECS (5 minutes),
+		 * so the far end is wedged. Exit, and the orchestrator starts a
+		 * fresh worker. */
 		logit("HPN: worker peer not draining for over 5 minutes "
 		    "(receive window pinned) - self-terminating");
 		cleanup_exit(HPN_EXIT_TCP_PEER_STALL);
 		break;
 	case HPN_WEDGE_PATH_DEGRADED:
-		/* Monitored only -- no self-termination yet. */
+		/* logged only */
 		logit("HPN: worker path degraded, sustained retransmits "
 		    "(cwnd=%u rtt=%uus)", h.raw.snd_cwnd, h.raw.rtt);
 		break;
 	case HPN_WEDGE_NONE:
-		ps_waiting = 0;	/* recovered; let a later stall episode re-log */
+		ps_waiting = 0;	/* recovered, so a later stall logs again */
 		break;
 	}
 	schedule_tcp_health_check();
+}
+
+/* HPN: if this ssh is a parallel-streams worker, arm the TCP health
+ * monitor on the connection to the server and tell the server, so it can
+ * watch the download path too. The server is told even when TCP_INFO is
+ * not usable here. ENV-VAR HPN_PARALLEL_WORKER is set by the orchestrator
+ * that started the worker. */
+static void
+tcp_health_arm(struct ssh *ssh)
+{
+	if (getenv("HPN_PARALLEL_WORKER") == NULL)
+		return;
+	hpn_cong_init(&tcp_health, connection_in);
+	tcp_health_armed = (tcp_health.avail != HPN_CONG_UNSUPPORTED);
+	debug_f("HPN: parallel-worker TCP health monitor %s on "
+	    "fd %d (avail=%d)",
+	    tcp_health_armed ? "armed" : "unavailable",
+	    connection_in, (int)tcp_health.avail);
+	schedule_tcp_health_check();
+	client_request_parallel_worker(ssh);
+}
+
+/* HPN: log a worker's last TCP health sample as it exits (see
+ * hpn_last_health). The orchestrator already tells the user why a worker
+ * died, so the numbers log at debug unless ENV-VAR HPN_PARALLEL_TRACE is
+ * set. */
+static void
+tcp_health_log_exit(int code)
+{
+	if (!hpn_have_last_health)
+		return;
+	do_log2(getenv("HPN_PARALLEL_TRACE") != NULL ?
+	    SYSLOG_LEVEL_INFO : SYSLOG_LEVEL_DEBUG1,
+	    "HPN transport exit: code=%d last_health_age=%llds "
+	    "cwnd=%u rtt=%uus rcv_space=%u retrans=%llu notsent=%u "
+	    "rto_time=%u", code,
+	    (long long)(monotime() - hpn_last_health_s),
+	    hpn_last_health.raw.snd_cwnd, hpn_last_health.raw.rtt,
+	    hpn_last_health.raw.rcv_space,
+	    (unsigned long long)hpn_last_health.raw.total_retrans,
+	    hpn_last_health.raw.notsent_bytes,
+	    hpn_last_health.raw.total_rto_time);
 }
 
 static void
@@ -891,6 +902,7 @@ client_wait_until_can_do_something(struct ssh *ssh, struct pollfd **pfdp,
 		ptimeout_deadline_monotime(&timeout, control_persist_exit_time);
 	if (options.server_alive_interval > 0)
 		ptimeout_deadline_monotime(&timeout, server_alive_time);
+	/* HPN: the worker TCP health poll and the metrics poll */
 	if (tcp_health_armed)
 		ptimeout_deadline_monotime(&timeout, tcp_health_check_time);
 	if (options.metrics)
@@ -930,6 +942,7 @@ client_wait_until_can_do_something(struct ssh *ssh, struct pollfd **pfdp,
 		server_alive_check(ssh);
 	}
 
+	/* HPN: poll the worker TCP health monitor once its deadline passes */
 	if (tcp_health_armed && monotime() >= tcp_health_check_time)
 		tcp_health_tick();
 }
@@ -1676,32 +1689,13 @@ client_loop(struct ssh *ssh, int have_pty, int escape_char_arg,
 	client_repledge();
 
 	start_time = monotime_double();
-	metrics_check_time = monotime() + options.metrics_interval; /* first metrics poll deadline */
 
 	/* Initialize variables. */
 	last_was_cr = 1;
 	exit_status = -1;
 	connection_in = ssh_packet_get_connection_in(ssh);
 	connection_out = ssh_packet_get_connection_out(ssh);
-
-	/*
-	 * Arm the parallel-worker TCP-health monitor.  ctx_init eagerly
-	 * probes TCP_INFO on the server socket, so this also exercises the
-	 * accessor on the real worker connection.  Gated on HPN_PARALLEL_WORKER
-	 * so only orchestrator-spawned workers run it.  No poll/decision yet.
-	 */
-	if (getenv("HPN_PARALLEL_WORKER") != NULL) {
-		hpn_cong_init(&tcp_health, connection_in);
-		tcp_health_armed =
-		    (tcp_health.avail != HPN_CONG_UNSUPPORTED);
-		debug_f("HPN: parallel-worker TCP health monitor %s on "
-		    "fd %d (avail=%d)",
-		    tcp_health_armed ? "armed" : "unavailable",
-		    connection_in, (int)tcp_health.avail);
-		schedule_tcp_health_check();
-		/* tell the server too, so it can monitor the download path */
-		client_request_parallel_worker(ssh);
-	}
+	tcp_health_arm(ssh);	/* HPN */
 
 	quit_pending = 0;
 
@@ -1740,8 +1734,10 @@ client_loop(struct ssh *ssh, int have_pty, int escape_char_arg,
 	}
 
 	schedule_server_alive_check();
-	if (options.metrics)
+	if (options.metrics) {
 		client_request_metrics(ssh); /* initial metrics polling */
+		metrics_check_time = monotime() + options.metrics_interval;
+	}
 
 	if (sigemptyset(&bsigset) == -1 ||
 	    sigaddset(&bsigset, SIGHUP) == -1 ||
@@ -1769,14 +1765,12 @@ client_loop(struct ssh *ssh, int have_pty, int escape_char_arg,
 
 	/* Main loop of the client for the interactive session mode. */
 	while (!quit_pending) {
-		/*
-		 * Metrics poll is driven by a ppoll deadline (armed above),
-		 * not by data activity, so it still fires on an idle
-		 * connection instead of waiting for the loop to wake.
-		 */
+		/* HPN: the metrics poll runs off its own poll deadline, so it
+		 * also fires on an idle connection */
 		if (options.metrics && monotime() >= metrics_check_time) {
 			client_request_metrics(ssh);
-			metrics_check_time = monotime() + options.metrics_interval;
+			metrics_check_time = monotime() +
+			    options.metrics_interval;
 		}
 		channel_did_enqueue = 0;
 
@@ -2238,10 +2232,8 @@ client_input_channel_req(int type, uint32_t seq, struct ssh *ssh)
 	} else if (strcmp(rtype, "exit-status") == 0) {
 		if ((r = sshpkt_get_u32(ssh, &exitval)) != 0)
 			goto out;
-		/* HPN diagnostic (debug2): every exit-status received, raw value
-		 * + routing, before any recording.  Shows whether a wedge code
-		 * (80-89) ever arrives, on which channel, and whether the
-		 * sticky lock is already held. */
+		/* HPN: log every exit-status as it arrives, where it goes, and
+		 * whether the worker exit code lock is already held */
 		debug2_f("HPN: recv exit-status chan=%u session_ident=%d "
 		    "exitval=%u hpn_locked=%d ctl_chan=%d", id, session_ident,
 		    exitval, exit_status_hpn_locked, c->ctl_chan);
@@ -2249,22 +2241,13 @@ client_input_channel_req(int type, uint32_t seq, struct ssh *ssh)
 			mux_exit_message(ssh, c, exitval);
 			success = 1;
 		} else if ((int)id == session_ident) {
-			/* Record exit value of local session.
-			 *
-			 * HPN: a transport self-termination code (80-89) is
-			 * "sticky" -- once seen it is not overwritten by a
-			 * later exit-status.  On a download wedge the server's
-			 * worker monitor sends exit-status(HPN_EXIT_TCP_*) and
-			 * then closes the channel; the subsequent normal
-			 * session teardown emits another exit-status with the
-			 * subsystem's code (usually 0).  We must keep the
-			 * first (the wedge cause) so the parallel orchestrator
-			 * reaps the precise code instead of a clobbering 0.
-			 * The lock only ever engages for the reserved HPN
-			 * range the HPN server sends, so ordinary ssh sessions
-			 * are unaffected.
-			 */
+			/* Record exit value of local session */
 			success = 1;
+			/* HPN: once a worker self-termination code
+			 * (HPN_EXIT_TCP_*) is recorded, the later exit-status
+			 * from session teardown must not replace it (see
+			 * exit_status_hpn_locked). A session sends only one
+			 * exit-status otherwise, so others are unaffected. */
 			if (!exit_status_hpn_locked) {
 				exit_status = exitval;
 				if (HPN_EXIT_IS_TCP(exitval))
@@ -2935,16 +2918,17 @@ client_process_request_metrics (struct ssh *ssh, int type, u_int32_t seq, void *
 	struct tm *info;
 	char timestamp[40];
 	char *metricsstring = NULL;
-	size_t tcpi_len, len = 0;
+	size_t len = 0;
+	socklen_t tcpi_len;
 	binn *metricsobj = NULL;
-	int r;
+	int r, blob_type = 0, blob_count = 0, blob_size;
 
 	time(&now);
 	info = localtime(&now);
 	strftime(timestamp, 40, "%d-%m-%Y %H:%M:%S", info);
 
-	/* malloc the string; paired with buflen in metrics_read_binn_object */
-	metricsstring = malloc(2048);
+	/* metrics_read_binn_object writes at most METRICS_STRING_LEN bytes */
+	metricsstring = xmalloc(METRICS_STRING_LEN);
 
 	/* get the local socket information */
 	int sock_in = ssh_packet_get_connection_in(ssh);
@@ -2961,7 +2945,7 @@ client_process_request_metrics (struct ssh *ssh, int type, u_int32_t seq, void *
 		snprintf(localfilename, 1024, "%s.%s", options.metrics_path, "local");
 	}
 
-	/* should be type 81 and if it's not then its likley that
+	/* should be type 81 and if it's not then its likely that
 	* the remote does not support polling. We can still get local data though
 	*/
 	if (type != SSH2_MSG_REQUEST_SUCCESS) {
@@ -2986,38 +2970,31 @@ client_process_request_metrics (struct ssh *ssh, int type, u_int32_t seq, void *
 		goto localonly;
 	}
 
-	/*
-	 * blob is the peer's reply = attacker-controlled. The binn convenience
-	 * getters trust the blob's own embedded size field, so validate the
-	 * whole structure against the actual received length first.
-	 * binn_is_valid_ex (with *psize = len) rejects an embedded size that
-	 * does not match len and any element that walks past the buffer;
-	 * without it a hostile peer could drive an out-of-bounds read. binn is
-	 * third party - this is its documented caller-side check, no binn change.
-	 */
-	{
-		int v_type = 0, v_count = 0, v_size;
-
-		if (len == 0 || len > INT_MAX) {
-			error("Remote metrics blob has implausible length. Skipping.");
-			fclose(remfptr);
-			goto localonly;
-		}
-		v_size = (int)len;
-		if (binn_is_valid_ex((void *)blob, &v_type, &v_count,
-		    &v_size) == FALSE || v_type != BINN_OBJECT) {
-			error("Remote metrics blob failed validation. Skipping.");
-			fclose(remfptr);
-			goto localonly;
-		}
+	/* blob comes from the peer, and the binn getters trust the size the
+	 * blob claims for itself. Check the whole object against the length
+	 * actually received first. binn_is_valid_ex, given blob_size = len,
+	 * rejects a claimed size that does not match and any element that runs
+	 * past the end, either of which would allow an out-of-bounds read. */
+	if (len == 0 || len > INT_MAX) {
+		error("Remote metrics blob has implausible length. Skipping.");
+		fclose(remfptr);
+		goto localonly;
+	}
+	blob_size = (int)len;
+	if (binn_is_valid_ex((void *)blob, &blob_type, &blob_count,
+	    &blob_size) == FALSE || blob_type != BINN_OBJECT) {
+		error("Remote metrics blob failed validation. Skipping.");
+		fclose(remfptr);
+		goto localonly;
 	}
 
 	/* create a string of the data from the (validated) binn object blob */
 	metrics_read_binn_object((void *)blob, metricsstring);
 
-	/* have we printed the header? (driven by the record's own field keys) */
+	/* have we printed the header? Its columns follow the record's keys */
 	if (metrics_hdr_remote_flag == 0) {
-		metrics_print_header(remfptr, "REMOTE CONNECTION", (void *)blob);
+		metrics_print_header(remfptr, "REMOTE CONNECTION",
+		    (void *)blob);
 		metrics_hdr_remote_flag = 1;
 	}
 	fprintf(remfptr, "%s, ", timestamp);
@@ -3047,26 +3024,27 @@ localonly:
 	}
 
 	/* zero first: getsockopt fills only the bytes the running kernel
-	 * supports, and the serializer reads the base field block unconditionally */
+	 * supports, and the serializer always reads the base fields */
 	memset(&local_tcp_info, 0, sizeof(local_tcp_info));
-	tcpi_len = (size_t)sizeof(local_tcp_info);
+	tcpi_len = sizeof(local_tcp_info);
 	if ((r = getsockopt(sock_in, IPPROTO_TCP, TCP_INFO, (void *)&local_tcp_info,
-			    (socklen_t *)&tcpi_len)) != 0){
+			    &tcpi_len)) != 0){
 		error("Could not read tcp_info from socket");
+		fclose(localfptr);
 		goto out;
 	}
 
 	/* we write and read to a binn object because it lets us
-	 * format the data consistently (tcpi_len is the getsockopt value-result
-	 * length = what the running kernel returned) */
-	metrics_write_binn_object(&local_tcp_info, (socklen_t)tcpi_len, metricsobj);
+	 * format the data consistently. tcpi_len is the length getsockopt
+	 * returned, so the serializer knows which fields the kernel filled. */
+	metrics_write_binn_object(&local_tcp_info, tcpi_len, metricsobj);
 
 	/* create a string of the data from the binn object metricsobj */
 	metrics_read_binn_object((void *)metricsobj, metricsstring);
 
 	if (metrics_hdr_local_flag == 0) {
 		metrics_print_header(localfptr, "LOCAL CONNECTION",
-				     (void *)metricsobj);
+		    (void *)metricsobj);
 		metrics_hdr_local_flag = 1;
 	}
 
@@ -3075,25 +3053,14 @@ localonly:
 	fclose (localfptr);
 #endif /* TCP_INFO */
 out:
+	binn_free(metricsobj);
 	free(metricsstring);
 }
 
-/* Use the SSH2_MSG_GLOBAL_REQUEST protocol to
- * ask the server to send metrics back to the client.
- * we use the non-canonical string stack-metrics@hpnssh.org
- * to indicate the type of request we want. If the receiver doesn't
- * understand it then the response indiactes a failure.
- * I can probably do this by using clint_input_global_request but
- * I need to understand that better.
- */
-/*
- * Tell the server this connection is a parallel-streams worker, so it may
- * arm its own TCP-health monitor and self-terminate on a wedge (gated
- * server-side by HPNWorkerSelfTerminate).  An opt-in flag only -- it
- * carries no data, and we don't need a reply: the server arms locally and
- * the client doesn't care whether it did.  Same global-request mechanism
- * as stack-metrics@hpnssh.org, different purpose.
- */
+/* HPN: tell the server this connection is a parallel-streams worker, so
+ * it can arm its own TCP health monitor, if HPNWorkersDie allows, and end
+ * the worker on a wedge. No reply is asked for, because the client does
+ * nothing different either way. */
 static void
 client_request_parallel_worker(struct ssh *ssh)
 {
@@ -3109,22 +3076,28 @@ client_request_parallel_worker(struct ssh *ssh)
 		fatal_fr(r, "send hpn-parallel-worker request");
 }
 
-void client_request_metrics(struct ssh *ssh) {
+/* HPN: ask the server for its TCP stack metrics with the
+ * stack-metrics@hpnssh.org global request. client_process_request_metrics
+ * handles the reply. A server that does not know the request answers with
+ * a failure, and only the local metrics are recorded. */
+static void
+client_request_metrics(struct ssh *ssh)
+{
 	int r;
 
 	debug3_f("Asking server for TCP stack metrics");
-	/* create a pakcet of GLOBAL_REQUEST type */
+	/* create a packet of GLOBAL_REQUEST type */
 	if ((r = sshpkt_start(ssh, SSH2_MSG_GLOBAL_REQUEST)) != 0 ||
 	    /* define the type of GLOBAL_REQUEST message */
 	    (r = sshpkt_put_cstring(ssh,
 	    "stack-metrics@hpnssh.org")) != 0 ||
 	    /* indicate if we want a response. 1 for yes 0 for no */
 	    (r = sshpkt_put_u8(ssh, 1)) != 0)
-		fatal_fr(r, "prepare stack request failure");
+		fatal_fr(r, "prepare stack metrics request");
 	/* send the packet */
 	if ((r = sshpkt_send(ssh)) != 0)
-		fatal_fr(r, "send stack request");
-	/* i believe this indicates what we are to use for a callback */
+		fatal_fr(r, "send stack metrics request");
+	/* register client_process_request_metrics as the cb handler */
 	client_register_global_confirm(client_process_request_metrics, NULL);
 }
 
@@ -3166,6 +3139,59 @@ client_send_env(struct ssh *ssh, int id, const char *name, const char *val)
 	    (r = sshpkt_put_cstring(ssh, val)) != 0 ||
 	    (r = sshpkt_send(ssh)) != 0)
 		fatal_fr(r, "send setenv");
+}
+
+/* HPN: rewrite a command whose program is scp so it runs hpnscp, for a
+ * server with hpn-prefixed binaries. hpnscp may put "env NAME=VAL ..." in
+ * front of the program, such as HPN_ENABLE_REMOTE_PROGRESS for -R
+ * transfers, so those assignments are skipped to find the program. */
+static void
+client_rewrite_scp_command(struct sshbuf *cmd)
+{
+	char *cur_cmd, *new_cmd = NULL;
+	const char *prog, *tok, *sp, *eq;
+	int r;
+
+	/* sshbuf_dup_string gives a NUL-terminated copy, or NULL if the
+	 * command holds a NUL, so nothing below reads past the end */
+	if ((cur_cmd = sshbuf_dup_string(cmd)) == NULL)
+		return;
+	prog = cur_cmd;
+	if (strncmp(prog, "env ", 4) == 0) {
+		tok = prog + 4;
+		while (*tok == ' ')
+			tok++;
+		while (*tok != '\0') {
+			sp = strchr(tok, ' ');
+			eq = strchr(tok, '=');
+			/* first token without '=' is the program */
+			if (eq == NULL || (sp != NULL && eq > sp))
+				break;
+			if (sp == NULL) {
+				tok += strlen(tok);
+				break;
+			}
+			tok = sp + 1;
+			while (*tok == ' ')
+				tok++;
+		}
+		prog = tok;
+	}
+	if (strncmp(prog, "scp", 3) == 0 &&
+	    (prog[3] == ' ' || prog[3] == '\0')) {
+		debug_f("Rewriting scp command for hpnscp.");
+		xasprintf(&new_cmd, "%.*shpn%s", (int)(prog - cur_cmd),
+		    cur_cmd, prog);
+		debug_f("Command was: %s and is now %s", cur_cmd, new_cmd);
+		/* replace the contents of 'cmd' with new_cmd. The caller
+		 * owns the sshbuf and frees it later, so it is reset here,
+		 * not freed and recreated */
+		sshbuf_reset(cmd);
+		if ((r = sshbuf_put(cmd, new_cmd, strlen(new_cmd))) != 0)
+			fatal_fr(r, "rewrite scp command");
+		free(new_cmd);
+	}
+	free(cur_cmd);
 }
 
 void
@@ -3255,69 +3281,9 @@ client_session2_setup(struct ssh *ssh, int id, int want_tty, int want_subsystem,
 		 * scp commands to look for hpnscp instead.
 		 */
 		if (ssh->compat & SSH_HPNSSH_PREFIX) {
-			/*
-			 * sshbuf_dup_string returns a NUL-terminated copy (and NULL
-			 * on an embedded NUL or OOM), so we never sprintf/strstr over
-			 * a non-NUL-terminated sshbuf_ptr.  Only rewrite a command
-			 * whose program token is "scp".
-			 */
-			char *cur_cmd = sshbuf_dup_string(cmd);
-			const char *prog = cur_cmd;
-
-			/*
-			 * HPN status relay: the launching hpnscp may prefix
-			 * the command with "env NAME=VAL ..." (e.g.
-			 * HPN_ENABLE_REMOTE_PROGRESS for -R transfers).  Skip
-			 * "env" and its NAME=VAL assignments so the program
-			 * token behind the prefix is what gets rewritten.
-			 */
-			if (prog != NULL && strncmp(prog, "env ", 4) == 0) {
-				const char *tok = prog + 4, *sp, *eq;
-
-				while (*tok == ' ')
-					tok++;
-				while (*tok != '\0') {
-					sp = strchr(tok, ' ');
-					eq = strchr(tok, '=');
-					/* first token without '=' is the
-					 * program */
-					if (eq == NULL ||
-					    (sp != NULL && eq > sp))
-						break;
-					if (sp == NULL) {
-						tok += strlen(tok);
-						break;
-					}
-					tok = sp + 1;
-					while (*tok == ' ')
-						tok++;
-				}
-				prog = tok;
-			}
-
-			if (cur_cmd != NULL && strncmp(prog, "scp", 3) == 0 &&
-			    (prog[3] == ' ' || prog[3] == '\0')) {
-				char *new_cmd = NULL;
-
-				debug_f("Rewriting scp command for hpnscp.");
-				xasprintf(&new_cmd, "%.*shpn%s",
-				    (int)(prog - cur_cmd), cur_cmd, prog);
-				debug_f("Command was: %s and is now %s",
-				      cur_cmd, new_cmd);
-				/* free the existing sshbuf 'cmd', recreate it and
-				 * write our new_cmd into the sshbuf struct */
-				sshbuf_free(cmd);
-				if ((cmd = sshbuf_new()) == NULL)
-					fatal("sshbuf_new failed in scp rewrite");
-				sshbuf_putf(cmd, "%s", new_cmd);
-				/* we use len later on so don't forget to
-				 * increment it by the number of new chars in the
-				 * command
-				 */
-				len += 3;
-				free(new_cmd);
-			}
-			free(cur_cmd);
+			client_rewrite_scp_command(cmd);	/* HPN */
+			/* the rewrite can lengthen the command */
+			len = sshbuf_len(cmd);
 		}
 		if ((cmdstring = sshbuf_dup_string(cmd)) == NULL)
 			fatal_f("sshbuf_dup_string failed");
@@ -3412,38 +3378,7 @@ client_stop_mux(void)
 void
 cleanup_exit(int i)
 {
-	/*
-	 * Transport-side fleet-freeze probe: on ANY exit (including the
-	 * silent remote-channel-close path that logs no classifier line),
-	 * report the last TCP-health sample so we can tell a wedge (cwnd
-	 * collapsed) from a peer-stall (receive window pinned) at death.
-	 * Only meaningful for parallel workers (health monitor armed).
-	 */
-	if (hpn_have_last_health) {
-		char hbuf[256];
-
-		snprintf(hbuf, sizeof(hbuf),
-		    "HPN transport exit: code=%d last_health_age=%llds "
-		    "cwnd=%u rtt=%uus rcv_space=%u retrans=%llu notsent=%u "
-		    "rto_time=%u", i,
-		    (long long)(monotime() - hpn_last_health_s),
-		    hpn_last_health.raw.snd_cwnd, hpn_last_health.raw.rtt,
-		    hpn_last_health.raw.rcv_space,
-		    (unsigned long long)hpn_last_health.raw.total_retrans,
-		    hpn_last_health.raw.notsent_bytes,
-		    hpn_last_health.raw.total_rto_time);
-		/* Developer telemetry: the orchestrator already gives the user
-		 * a single plain-language line per worker death/respawn, so
-		 * the exit stats stay at debug - even for self-diagnosed TCP
-		 * exits (the diagnosis reaches the user via the orchestrator
-		 * heartbeat; the numbers are for developers).  ENV-VAR
-		 * HPN_PARALLEL_TRACE (developer-only) re-promotes it for
-		 * harness runs whose log analysis greps these lines. */
-		if (getenv("HPN_PARALLEL_TRACE") != NULL)
-			logit("%s", hbuf);
-		else
-			debug("%s", hbuf);
-	}
+	tcp_health_log_exit(i);	/* HPN */
 	leave_raw_mode(options.request_tty == REQUEST_TTY_FORCE);
 	if (options.control_path != NULL && muxserver_sock != -1)
 		unlink(options.control_path);
