@@ -49,7 +49,7 @@
 #include "sshpty.h"
 #include "readconf.h"
 #include "clientloop.h"
-#include "hpn-mux-signal.h"
+#include "hpn-mux-signal.h"	/* HPN: hpnssh -O signal */
 
 /* from ssh.c */
 extern int tty_flag;
@@ -458,6 +458,15 @@ mux_master_process_new_session(struct ssh *ssh, u_int rid,
 	nc = channel_new(ssh, "session", SSH_CHANNEL_OPENING,
 	    new_fd[0], new_fd[1], new_fd[2], window, packetmax,
 	    CHAN_EXTENDED_WRITE, "client-session", CHANNEL_NONBLOCK_STDIO);
+	/* HPN: the same setup ssh_session2_open (ssh.c) gives its session */
+	if (options.tcp_rcv_buf_poll > 0 && !options.hpn_disabled) {
+		nc->dynamic_window = 1;
+		ssh_packet_enable_hpn_bulk(ssh);
+		channel_set_hpn_memlimit(options.hpn_memory_limit);
+		debug("Enabled Dynamic Window Scaling");
+	} else if (options.hpn_disabled) {
+		verbose("HPN Disabled");
+	}
 	if (cctx->want_tty)
 		channel_set_tty(ssh, nc);
 
@@ -526,7 +535,16 @@ mux_master_process_ext_info(struct ssh *ssh, u_int rid,
 		status = 1;
 	} else if (strcmp(name, HPN_MUX_SIGNAL_EXT) == 0) {
 		/* HPN: an action rather than information, see
-		 * hpn-mux-signal.c */
+		 * hpn-mux-signal.c. It asks first, as terminate does. */
+		if ((options.control_master == SSHCTL_MASTER_ASK ||
+		    options.control_master == SSHCTL_MASTER_AUTO_ASK) &&
+		    !ask_permission("Signal shared sessions on %s? ", host)) {
+			debug2_f("signal refused by user");
+			reply_error(reply, MUX_S_PERMISSION_DENIED, rid,
+			    "Permission denied");
+			free(name);
+			return 0;
+		}
 		msg = hpn_mux_signal_sessions(ssh);
 		status = 1;
 	} else {
@@ -539,6 +557,7 @@ mux_master_process_ext_info(struct ssh *ssh, u_int rid,
 	    (r = sshbuf_put_u32(reply, status)) != 0 ||
 	    (r = sshbuf_put_cstring(reply, msg)) != 0)
 		fatal_fr(r, "reply");
+	free(name);
 	free(msg);
 
 	return 0;
