@@ -73,7 +73,7 @@
 #include "log.h"
 #include "misc.h"
 #include "channels.h"
-#include "tcpi-portable.h"	/* cross-platform TCP_INFO / TCP_CONNECTION_INFO accessor */
+#include "tcpi-portable.h"	/* HPN: cross-platform TCP_CONNECTION_INFO accessor */
 #include "hpn-compress.h"	/* HPN: HPN_ZSTD_RATIO_ONE */
 #include "compat.h"
 #include "canohost.h"
@@ -97,23 +97,19 @@
  * throughput. This is not a great solution. */
 #define NON_HPN_WINDOW_MAX (15 * 1024 * 1024)
 
-/* Floor for the TCP_INFO-derived window cap in channel_tcpwinsz(): keeps a
- * small/early kernel signal (before autotune grows it) from strangling the
- * window. */
-#define CHANNEL_OUTPUT_HWM_FLOOR (8 * 1024 * 1024)  /* min window cap, bytes */
+/* HPN: the lowest the TCP_INFO window cap in channel_tcpwinsz goes, so a
+ * small early kernel signal does not choke the window before autotuning
+ * grows it. In bytes. */
+#define CHANNEL_WINDOW_CAP_FLOOR	(8 * 1024 * 1024)
 
-/* Cap the advertised window at this PERCENT of the TCP_INFO-derived limit
- * (tcpi_rcv_ssthresh preferred, tcpi_rcv_space as fallback - see
- * channel_tcpwinsz for the ladder and its history) instead of letting it
- * grow to SO_RCVBUF.  SO_RCVBUF over-reports ~2x (kernel doubles it for skb
- * overhead) on top of autotune's ~2-4x-BDP over-allocation, so growing the
- * window to it over-advertises several-fold and just lets c->output
- * over-fill on a slow consumer.
- *
- * The 10% headroom lets the channel window lead the kernel signal slightly
- * as it converges, so SSH flow control does not under-cut what TCP itself
- * would allow; HPNMemoryLimit remains the hard bound. */
-#define CHANNEL_WINDOW_RCVSPACE_PCT 110u
+/* HPN: the window cap as a percentage of the TCP_INFO receive signal in
+ * channel_tcpwinsz. SO_RCVBUF is not the cap because it over-reports. The
+ * kernel doubles it for skb overhead, and autotuning sizes it at two to
+ * four times the BDP, so a window grown to it lets c->output over-fill
+ * behind a slow consumer. The 10% headroom lets the window lead the
+ * kernel signal as it converges, so SSH flow control does not undercut
+ * TCP. HPNMemoryLimit stays the hard bound. */
+#define CHANNEL_WINDOW_CAP_PCT	110u
 
 /* Per-channel callback for pre/post IO actions */
 typedef void chan_fn(struct ssh *, Channel *c);
@@ -247,22 +243,16 @@ static int rdynamic_connect_finish(struct ssh *, Channel *);
 /* Setup helper */
 static void channel_handler_init(struct ssh_channels *sc);
 
-/* default values to enable hpn and the initial buffer size */
-static int hpn_disabled = 0;
-
-/* HPN memory limit level and corresponding caps.
- * this allows the user to have hpn-ssh use higher receive
- * buffer limits at run time. We do it this way because at higher
- * buffer sizes there can be a ballooning of memory in some
- * situations such as when there is local I/O contention. */
+/* HPN: the HPNMemoryLimit level, set at run time so a user can allow
+ * larger receive windows. It is a choice because large buffers can
+ * balloon memory in some cases, such as local I/O contention. */
 static int hpn_memlimit = HPN_MEMLIMIT_DEFAULT;
 
-/* We give them a choice of 3 limits. This corresponds to
- * default, high, and max, respectively.  HPN_MEMLIMIT_MAX is kept
- * deliberately equal to SSHBUF_SIZE_MAX (sshbuf.h): channel_tcpwinsz()
- * clamps the window to SSHBUF_SIZE_MAX, so a larger tier would be silently
- * capped.  Change one, change the other. */
-static const u_int32_t hpn_memlimit_caps[] = {
+/* HPN: the window cap for each HPNMemoryLimit level, indexed by the
+ * HPN_MEMLIMIT_* values in channels.h. The max level equals SSHBUF_SIZE_MAX
+ * (sshbuf.h), because channel_tcpwinsz clamps the window to it and a
+ * larger level would be capped silently. Change one, change the other. */
+static const uint32_t hpn_memlimit_caps[] = {
 	0x08000000,	/* HPN_MEMLIMIT_DEFAULT: 128 MB */
 	0x10000000,	/* HPN_MEMLIMIT_HIGH:    256 MB */
 	0x20000000,	/* HPN_MEMLIMIT_MAX:     512 MB */
@@ -1141,10 +1131,8 @@ channel_format_status(const Channel *c)
 	return ret;
 }
 
-/*
- * HPN: call cb for every allocated channel. hpn-mux-signal.c uses it to
- * find the sessions a ControlMaster carries. cb must not free channels.
- */
+/* HPN: call cb for every allocated channel. hpn-mux-signal.c uses it to
+ * find the sessions a ControlMaster carries. cb must not free channels. */
 void
 channel_foreach(struct ssh *ssh, void (*cb)(struct ssh *, Channel *, void *),
     void *ctx)
@@ -1399,11 +1387,21 @@ channel_pre_connecting(struct ssh *ssh, Channel *c)
 	c->io_want = SSH_CHAN_IO_SOCK_W;
 }
 
-static int
-channel_tcpwinsz(struct ssh *ssh, Channel *c)
+/* HPN: the receive window that channel_check_window grows a
+ * dynamic-window channel toward. It starts from SO_RCVBUF, is capped from
+ * TCP_INFO where the platform has it, and is then held to the
+ * HPNMemoryLimit cap, SSHBUF_SIZE_MAX, and the 15 MB limit for non-HPN
+ * OpenSSH 8.9 and later. Off a socket it is 128 KB, and if SO_RCVBUF
+ * cannot be read it is 2 MB. */
+static uint32_t
+channel_tcpwinsz(struct ssh *ssh)
 {
-	u_int32_t tcpwinsz = 0;
-	u_int32_t memlimit_cap = hpn_memlimit_caps[hpn_memlimit];
+	struct tcpi_portable t;
+	uint32_t tcpwinsz = 0;
+	uint32_t memlimit_cap = hpn_memlimit_caps[hpn_memlimit];
+	uint32_t cap_src = 0, bdp_cap;
+	uint64_t plain;
+	u_int ratio_m;
 	socklen_t optsz = sizeof(tcpwinsz);
 	int ret = -1;
 	int sockfd;
@@ -1414,15 +1412,12 @@ channel_tcpwinsz(struct ssh *ssh, Channel *c)
 
 	sockfd = ssh_packet_get_connection_in(ssh);
 
-	/*
-	 * SO_RCVBUF is the portable BASE value: it is cheap, exists on every
-	 * platform, and every HPN release before 19 sized the window from it
-	 * ALONE.  It still serves two roles: the early-connection value
-	 * (before TCP_INFO has anything meaningful) and the only signal on
-	 * platforms without a usable TCP_INFO.  Where TCP_INFO is available
-	 * it is capped below, because SO_RCVBUF over-reports usable capacity
-	 * several-fold (see CHANNEL_WINDOW_RCVSPACE_PCT).
-	 */
+	/* SO_RCVBUF is the base value. It is cheap and exists on every
+	 * platform. It is the value early in a connection, before TCP_INFO
+	 * has anything useful, and the only signal where TCP_INFO is not
+	 * available. Where TCP_INFO is available the value is capped below,
+	 * because SO_RCVBUF over-reports usable capacity several-fold (see
+	 * CHANNEL_WINDOW_CAP_PCT). */
 	ret = getsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &tcpwinsz, &optsz);
 
 	/* error on the socket - this should never happen */
@@ -1432,49 +1427,38 @@ channel_tcpwinsz(struct ssh *ssh, Channel *c)
 		return (2 * 1024 * 1024);
 	}
 
-	/* Cap the window from TCP_INFO where available.  The preferred
-	 * signal is tcpi_rcv_ssthresh: the kernel's OWN allowance for the
-	 * advertised receive window - what TCP itself is prepared to let
-	 * the peer put in flight.  History matters here: hpn19 first
-	 * shipped this cap on tcpi_rcv_space, the consumed-bytes-per-RTT
-	 * estimate, and measurement showed that to be self-referential -
-	 * the window limits consumption, consumption is what rcv_space
-	 * measures, so each feeds the other and the window creeps ~10% per
-	 * refresh from the 8MB floor (8MB -> 67MB over a 108s transfer at
-	 * 100ms; every transfer shorter than the ramp ran window-limited
-	 * at ~28MB/RTT).  rcv_ssthresh is not consumption-coupled, reaches
-	 * path scale in seconds, and HPNMemoryLimit stays the hard bound
-	 * on what a stalled sink can strand in c->output.  rcv_space
-	 * remains the fallback where rcv_ssthresh is not populated
-	 * (non-Linux); plain SO_RCVBUF where TCP_INFO is absent entirely. */
-	{
-		struct tcpi_portable t;
-
-		if (tcpi_portable_get(sockfd, &t) == 0) {
-			/* HPN: both signals are WIRE (post-compression)
-			 * sizes, but the channel window flow-controls
-			 * PLAINTEXT data.  Scale by the measured
-			 * decompression ratio (in thousandths) so the
-			 * window reflects the plaintext BDP. */
-			u_int ratio_m = ssh_packet_get_decomp_ratio_milli(ssh);
-			u_int32_t cap_src = 0;
-
-			if ((t.avail_flags & TCPI_AVAIL_RCV_SSTHRESH) &&
-			    t.rcv_ssthresh > 0)
-				cap_src = t.rcv_ssthresh;
-			else if (t.rcv_space > 0)
-				cap_src = t.rcv_space;
-			if (cap_src > 0) {
-				u_int32_t bdp_cap = (u_int32_t)MINIMUM(
-				    (uint64_t)cap_src * ratio_m /
-				    HPN_ZSTD_RATIO_ONE *
-				    CHANNEL_WINDOW_RCVSPACE_PCT / 100,
-				    (uint64_t)0xffffffffU);
-				if (bdp_cap < CHANNEL_OUTPUT_HWM_FLOOR)
-					bdp_cap = CHANNEL_OUTPUT_HWM_FLOOR;
-				if (tcpwinsz > bdp_cap)
-					tcpwinsz = bdp_cap;
-			}
+	/* Cap the window from TCP_INFO where it is available. The preferred
+	 * signal is tcpi_rcv_ssthresh, the kernel's own limit on the window
+	 * it advertises, which is how much TCP will let the peer put in
+	 * flight. tcpi_rcv_space comes second because it measures the bytes
+	 * consumed per RTT, and the window limits consumption. A cap on
+	 * rcv_space feeds back on itself and grows only about 10% per
+	 * refresh from the floor (8 MB to 67 MB over 108 s at 100 ms RTT).
+	 * rcv_ssthresh does not depend on consumption and reaches path scale
+	 * in seconds. rcv_space is the fallback where rcv_ssthresh is not
+	 * filled in (outside Linux), and SO_RCVBUF stands alone where there
+	 * is no TCP_INFO. HPNMemoryLimit stays the hard bound on what a
+	 * stalled sink can leave in c->output. */
+	if (tcpi_portable_get(sockfd, &t) == 0) {
+		/* HPN: both signals count wire bytes, after compression, but
+		 * the channel window counts plaintext. Scaling by the measured
+		 * decompression ratio, in thousandths, sizes the window for
+		 * the plaintext BDP. */
+		ratio_m = ssh_packet_get_decomp_ratio_milli(ssh);
+		if ((t.avail_flags & TCPI_AVAIL_RCV_SSTHRESH) &&
+		    t.rcv_ssthresh > 0)
+			cap_src = t.rcv_ssthresh;
+		else if (t.rcv_space > 0)
+			cap_src = t.rcv_space;
+		if (cap_src > 0) {
+			/* plaintext bytes the wire signal stands for */
+			plain = (uint64_t)cap_src * ratio_m / HPN_ZSTD_RATIO_ONE;
+			plain = plain * CHANNEL_WINDOW_CAP_PCT / 100;
+			bdp_cap = (uint32_t)MINIMUM(plain, (uint64_t)0xffffffffU);
+			if (bdp_cap < CHANNEL_WINDOW_CAP_FLOOR)
+				bdp_cap = CHANNEL_WINDOW_CAP_FLOOR;
+			if (tcpwinsz > bdp_cap)
+				tcpwinsz = bdp_cap;
 		}
 	}
 
@@ -2641,7 +2625,7 @@ channel_check_window(struct ssh *ssh, Channel *c)
 	    c->local_window < c->local_window_max/2) &&
 	    c->local_consumed > 0) {
 		int addition = 0;
-		u_int32_t tcpwinsz = channel_tcpwinsz(ssh, c);
+		uint32_t tcpwinsz = channel_tcpwinsz(ssh);
 		u_int grant;
 
 		/* adjust max window size if we are in a dynamic environment
@@ -2653,10 +2637,9 @@ channel_check_window(struct ssh *ssh, Channel *c)
 			      c->local_window_max, addition);
 		}
 
-		/* Grant back everything consumed plus any window growth.
-		 * Memory stays bounded without throttling: c->output can hold
-		 * at most one window (credit conservation), and the window is
-		 * clamped to HPNMemoryLimit. */
+		/* HPN: grant back everything consumed plus any window growth.
+		 * c->output holds at most one window, and the window is
+		 * clamped to HPNMemoryLimit, so memory stays bounded. */
 		grant = c->local_consumed + (u_int)addition;
 		c->local_consumed = 0;
 
@@ -3245,7 +3228,7 @@ channel_after_poll(struct ssh *ssh, struct pollfd *pfd, u_int npfd)
 static int
 channel_output_poll_input_open(struct ssh *ssh, Channel *c)
 {
-	size_t len, plen;
+	size_t len, plen, limit;
 	const u_char *pkt;
 	int r;
 
@@ -3292,8 +3275,7 @@ channel_output_poll_input_open(struct ssh *ssh, Channel *c)
 		return 1;
 	}
 
-	/* Enqueue packets for buffered data.  Loop to drain as much as
-	 * the remote window and output buffer backpressure allow. */
+	/* Enqueue packet for buffered data. */
 	if (len > c->remote_window)
 		len = c->remote_window;
 	if (len > c->remote_maxpacket)
@@ -3301,8 +3283,11 @@ channel_output_poll_input_open(struct ssh *ssh, Channel *c)
 	if (len == 0)
 		return 0;
 
-	size_t limit = ssh_packet_bulk_write_limit(ssh);
-
+	/* HPN: keep sending until c->input is empty, the remote window is
+	 * spent, the output buffer reaches the bulk write limit, or a rekey
+	 * starts. Once a rekey starts, packets are queued in memory until it
+	 * finishes, so the loop stops there. */
+	limit = ssh_packet_bulk_write_limit(ssh);
 	do {
 		if ((r = sshpkt_start(ssh, SSH2_MSG_CHANNEL_DATA)) != 0 ||
 		    (r = sshpkt_put_u32(ssh, c->remote_id)) != 0 ||
@@ -3315,13 +3300,12 @@ channel_output_poll_input_open(struct ssh *ssh, Channel *c)
 		c->remote_window -= len;
 
 		len = sshbuf_len(c->input);
-		if (len == 0)
-			break;
 		if (len > c->remote_window)
 			len = c->remote_window;
 		if (len > c->remote_maxpacket)
 			len = c->remote_maxpacket;
-	} while (len > 0 && sshbuf_len(ssh_packet_get_output(ssh)) < limit);
+	} while (len > 0 && !ssh_packet_is_rekeying(ssh) &&
+	    sshbuf_len(ssh_packet_get_output(ssh)) < limit);
 
 	return 1;
 }
@@ -4124,16 +4108,7 @@ channel_fwd_bind_addr(struct ssh *ssh, const char *listen_addr, int *wildcardp,
 	return addr;
 }
 
-/* allow the client to diable hpn. No access to the
- * options struct here */
-void
-channel_set_hpn_disabled(int external_hpn_disabled)
-{
-	hpn_disabled = external_hpn_disabled;
-	debug("HPN Disabled: %d", hpn_disabled);
-}
-
-/* allow server or client to set the memory limit.
+/* HPN: allow server or client to set the memory limit.
  * we need a setter because channels doesn't have
  * access to the options struct */
 void

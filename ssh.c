@@ -2282,15 +2282,6 @@ ssh_session2_setup(struct ssh *ssh, int id, int success, void *arg)
 	    NULL, fileno(stdin), command, environ);
 }
 
-/* this used to do a lot more but now it just checks to see
- * if we are disabling hpn */
-static void
-hpn_options_init(struct ssh *ssh)
-{
-	channel_set_hpn_disabled(options.hpn_disabled);
-	debug_f("HPN disabled: %d", options.hpn_disabled);
-}
-
 /* open new channel for a session */
 static int
 ssh_session2_open(struct ssh *ssh)
@@ -2326,6 +2317,8 @@ ssh_session2_open(struct ssh *ssh)
 		ssh_packet_enable_hpn_bulk(ssh);
 		channel_set_hpn_memlimit(options.hpn_memory_limit);
 		debug("Enabled Dynamic Window Scaling");
+	} else if (options.hpn_disabled) {
+		verbose("HPN Disabled");
 	}
 
 	if (tty_flag)
@@ -2346,13 +2339,6 @@ ssh_session2(struct ssh *ssh, const struct ssh_conn_info *cinfo)
 	int r, id = -1;
 	char *cp, *tun_fwd_ifname = NULL;
 	int fips = 0;
-
-	/*
-	 * We need to initialize this early because the forwarding logic below
-	 * might open channels that use the hpn buffer sizes.  We can't send a
-	 * window of -1 (the default) to the server as it breaks things.
-	 */
-	hpn_options_init(ssh);
 
 	/* XXX should be pre-session */
 	if (!options.control_persist)

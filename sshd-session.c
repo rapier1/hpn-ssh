@@ -1213,9 +1213,6 @@ main(int ac, char **av)
 	    rdomain == NULL ? "" : "\"");
 	free(laddr);
 
-	/* set the HPN options for the child */
-	channel_set_hpn_disabled(options.hpn_disabled);
-
 	/*
 	 * We don't want to listen forever unless the other side
 	 * successfully authenticates itself.  So we set up an alarm which is
