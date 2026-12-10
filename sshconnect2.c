@@ -71,7 +71,7 @@
 #include "utf8.h"
 #include "ssh-sk.h"
 #include "sk-api.h"
-#include "cipher-switch.h"
+#include "cipher-switch.h" /* HPN */
 
 #ifdef GSSAPI
 #include "ssh-gss.h"
@@ -224,13 +224,11 @@ order_hostkeyalgs(char *host, struct sockaddr *hostaddr, u_short port,
 	return ret;
 }
 
-/*
- * HPN: the client's compression proposal.  -z / ZstdLevel means zstd is
- * REQUIRED: propose zstd@hpnssh.org alone, with the marker that carries
+/* HPN: the client's compression proposal. -z / ZstdLevel means zstd is
+ * required: propose zstd@hpnssh.org alone, with the marker that carries
  * the level to the server, so a peer without it fails the KEX with a
  * clear no-match instead of silently degrading to the slow zlib or to
- * nothing.  Otherwise the stock zlib/none list.
- */
+ * nothing. Otherwise the stock zlib/none list. */
 static const char *
 client_compression_list(void)
 {
@@ -507,22 +505,20 @@ ssh_userauth2(struct ssh *ssh, const char *local_user,
 	if (!authctxt.success)
 		fatal("Authentication failed.");
 
-	/*
-	 * If the user wants to use the none cipher and/or none mac, do it post authentication
-	 * and only if the right conditions are met -- both of the NONE commands
-	 * must be true and there must be no tty allocated.
-	 */
+	/* If the user wants to use the none cipher and/or none mac, do it post
+	 * authentication and only if the right conditions are met. Both of the
+	 * NONE commands must be true and there must be no tty allocated. */
 	if (options.none_switch == 1 && options.none_enabled == 1) {
 		char *myproposal[PROPOSAL_MAX];
-		char *s = NULL;
 		const char *none_cipher = "none";
+		/* NONEMAC can only be used in context of the NONE CIPHER */
+		const char *macs = options.nonemac_enabled == 1 ?
+		    "none" : options.macs;
 		if (!tty_flag) { /* no null on tty sessions */
-			/*
-			 * Refuse up front if the server did not advertise
+			/* HPN: refuse up front if the server did not advertise
 			 * the none cipher (NoneEnabled), rather than
 			 * committing to a rekey that negotiates a normal
-			 * cipher, desyncs, and corrupts the stream.
-			 */
+			 * cipher, desyncs, and corrupts the stream. */
 			if (!ssh->kex->server_offered_none_cipher)
 				fatal("Server does not permit the none cipher. Exiting.");
 			if (options.nonemac_enabled == 1 &&
@@ -530,32 +526,22 @@ ssh_userauth2(struct ssh *ssh, const char *local_user,
 				fatal("Server does not permit none MAC. Exiting.");
 
 			debug("Requesting none rekeying...");
-			kex_proposal_populate_entries(ssh, myproposal, s, none_cipher,
-						      options.macs,
-						      client_compression_list(),
-						      options.hostkeyalgorithms);
+			kex_proposal_populate_entries(ssh, myproposal,
+			    options.kex_algorithms, none_cipher, macs,
+			    client_compression_list(), options.hostkeyalgorithms);
 			fprintf(stderr, "WARNING: ENABLED NONE CIPHER!!!\n");
-
-			/* NONEMAC can only be used in context of the NONE CIPHER */
-			if (options.nonemac_enabled == 1) {
-				const char *none_mac = "none";
-				kex_proposal_free_entries(myproposal);  /* free first call's allocations */
-				kex_proposal_populate_entries(ssh, myproposal, s, none_cipher,
-							      none_mac,
-							      client_compression_list(),
-							      options.hostkeyalgorithms);
+			if (options.nonemac_enabled == 1)
 				fprintf(stderr, "WARNING: ENABLED NONE MAC\n");
-			}
-			kex_prop2buf(ssh->kex->my, myproposal);
+			if ((r = kex_prop2buf(ssh->kex->my, myproposal)) != 0)
+				fatal_fr(r, "kex_prop2buf");
+			kex_proposal_free_entries(myproposal);
 			packet_request_rekeying();
 		} else {
-			/*
-			 * The user asked for the none cipher but a TTY is
+			/* HPN: the user asked for the none cipher but a TTY is
 			 * allocated. none over an interactive session is not
-			 * permitted; do not silently fall back to an encrypted
-			 * session - drop with a clear reason, consistent with
-			 * the non-TTY refusal above.
-			 */
+			 * permitted. Do not silently fall back to an encrypted
+			 * session. Drop with a clear reason, consistent with
+			 * the non-TTY refusal above. */
 			fatal("The none cipher cannot be used with a TTY or interactive session. Exiting.");
 		}
 	}
