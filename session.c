@@ -1488,6 +1488,26 @@ child_close_fds(struct ssh *ssh)
 	closefrom(STDERR_FILENO + 1);
 }
 
+/* HPN: the sftp-server command with the operator's sshd_config controls
+ * appended: -B HPNUseBundle, -O HPNWriterPool, and -W the per-user
+ * worker cap when configured (>0). Passed as argv (not env) so a user
+ * cannot override them under PermitUserEnvironment. The caller frees the
+ * result. */
+static char *
+session_hpn_sftp_command(const char *cmd)
+{
+	char *hpncmd;
+
+	if (options.hpn_max_concurrent_workers > 0)
+		xasprintf(&hpncmd, "%s -B %d -O %d -W %d", cmd,
+		    options.hpn_use_bundle, options.hpn_writer_pool,
+		    options.hpn_max_concurrent_workers);
+	else
+		xasprintf(&hpncmd, "%s -B %d -O %d", cmd,
+		    options.hpn_use_bundle, options.hpn_writer_pool);
+	return hpncmd;
+}
+
 /*
  * Performs common processing for the child, such as setting up the
  * environment, closing extra file descriptors, setting the user and group
@@ -1638,23 +1658,11 @@ do_child(struct ssh *ssh, Session *s, const char *command)
 		char *sftp_cmd;
 
 		setproctitle("%s@%s", s->pw->pw_name, INTERNAL_SFTP_NAME);
-		/*
-		 * HPN: append the operator's sshd_config controls so
-		 * internal-sftp honors them too, matching the external sftp
-		 * subsystem in session_subsystem_req: -B HPNUseBundle, -O
-		 * HPNWriterPool, and -W the per-user worker cap when configured
-		 * (>0).  Passed as argv (not env) so a user cannot override them
-		 * under PermitUserEnvironment.
-		 */
-		if (options.hpn_max_concurrent_workers > 0)
-			xasprintf(&sftp_cmd, "%s -B %d -O %d -W %d",
-			    command == NULL ? "sftp-server" : command,
-			    options.hpn_use_bundle, options.hpn_writer_pool,
-			    options.hpn_max_concurrent_workers);
-		else
-			xasprintf(&sftp_cmd, "%s -B %d -O %d",
-			    command == NULL ? "sftp-server" : command,
-			    options.hpn_use_bundle, options.hpn_writer_pool);
+		/* HPN: internal-sftp honors the operator's controls too,
+		 * matching the external sftp subsystem in
+		 * session_subsystem_req */
+		sftp_cmd = session_hpn_sftp_command(command == NULL ?
+		    "sftp-server" : command);
 		if (argv_split(sftp_cmd, &sftp_argc, &sftp_argv, 1) != 0) {
 			error("internal error: can't split internal-sftp "
 			    "arguments");
@@ -1984,24 +1992,11 @@ session_subsystem_req(struct ssh *ssh, Session *s)
 		free(type);
 		if (s->is_subsystem == SUBSYSTEM_EXT &&
 		    strcmp(s->subsys, "sftp") == 0) {
-			/*
-			 * HPN: hand the operator's sshd_config controls to the
-			 * hpnsftp-server via argv (not env, so a user cannot
-			 * override them under PermitUserEnvironment): -B
-			 * HPNUseBundle, -O HPNWriterPool, and -W the per-user
-			 * worker cap when configured (>0).  Assumes the "sftp"
-			 * subsystem binary is HPN-aware (expected under hpnsshd).
-			 */
-			char *hpncmd;
-			if (options.hpn_max_concurrent_workers > 0)
-				xasprintf(&hpncmd, "%s -B %d -O %d -W %d", cmd,
-				    options.hpn_use_bundle,
-				    options.hpn_writer_pool,
-				    options.hpn_max_concurrent_workers);
-			else
-				xasprintf(&hpncmd, "%s -B %d -O %d", cmd,
-				    options.hpn_use_bundle,
-				    options.hpn_writer_pool);
+			/* HPN: hand the operator's controls to the
+			 * hpnsftp-server. Assumes the "sftp" subsystem binary
+			 * is HPN-aware (expected under hpnsshd). */
+			char *hpncmd = session_hpn_sftp_command(cmd);
+
 			success = do_exec(ssh, s, hpncmd) == 0;
 			free(hpncmd);
 		} else {
