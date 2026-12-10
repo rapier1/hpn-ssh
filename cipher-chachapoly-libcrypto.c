@@ -69,8 +69,8 @@ chachapoly_new(const u_char *key, u_int keylen)
 	if ((mac = EVP_MAC_fetch(NULL, "POLY1305", NULL)) == NULL)
 		goto fail;
 	ctx->poly_ctx = EVP_MAC_CTX_new(mac);
-	EVP_MAC_FREE(mac); /* context holds the reference */
-	if (ctr->poly_ctx == NULL)
+	EVP_MAC_free(mac); /* context holds the reference */
+	if (ctx->poly_ctx == NULL)
 		goto fail;
 #else
 	ctx->poly_ctx = NULL;
