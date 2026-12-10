@@ -386,14 +386,13 @@ cipher_init(struct sshcipher_ctx **ccp, const struct sshcipher *cipher,
 	/* the following block is for AES-CTR-MT cipher switching
 	 * if we are using the ctr cipher and we are post-auth then
 	 * start the threaded cipher. If OSSL supports providers (OSSL 3.0+) then
-	 * we load our hpnssh provider. If it doesn't (OSSL =< 1.1) then we use the
+	 * we load our hpnssh provider. If it doesn't (OSSL <= 1.1) then we use the
 	 * _meth_new process found in cipher-ctr-mt.c */
 	if (strstr(cc->cipher->name, "ctr") && enable_threads) {
 #ifdef WITH_OPENSSL3
-		/* this version of openssl uses providers.
-		 * Cache the provider and cipher objects as singletons
-		 * so we don't leak on rekey. */
-		static OSSL_LIB_CTX *aes_lib = NULL;
+		/* HPN: OpenSSL 3 uses providers. The provider and the three
+		 * ciphers are loaded on first use and kept for the life of
+		 * the process, so a rekey does not leak them. */
 		static OSSL_PROVIDER *aes_mt_provider = NULL;
 		static EVP_CIPHER *aes_ctr_mt_128 = NULL;
 		static EVP_CIPHER *aes_ctr_mt_192 = NULL;
@@ -401,18 +400,21 @@ cipher_init(struct sshcipher_ctx **ccp, const struct sshcipher *cipher,
 		type = NULL;
 
 		if (aes_mt_provider == NULL) {
-			if (OSSL_PROVIDER_add_builtin(aes_lib, "hpnssh",
-						      OSSL_provider_init) != 1) {
+			if (OSSL_PROVIDER_add_builtin(NULL, "hpnssh",
+			    OSSL_provider_init) != 1) {
 				fatal("Failed to add HPN-SSH provider for AES-CTR");
 			}
-			aes_mt_provider = OSSL_PROVIDER_load(aes_lib, "hpnssh");
+			aes_mt_provider = OSSL_PROVIDER_load(NULL, "hpnssh");
 			if (aes_mt_provider == NULL) {
 				ERR_print_errors_fp(stderr);
 				fatal("Failed to load HPN-SSH AES-CTR-MT provider.");
 			}
-			aes_ctr_mt_128 = EVP_CIPHER_fetch(aes_lib, "aes_ctr_mt_128", NULL);
-			aes_ctr_mt_192 = EVP_CIPHER_fetch(aes_lib, "aes_ctr_mt_192", NULL);
-			aes_ctr_mt_256 = EVP_CIPHER_fetch(aes_lib, "aes_ctr_mt_256", NULL);
+			aes_ctr_mt_128 = EVP_CIPHER_fetch(NULL,
+			    "aes_ctr_mt_128", NULL);
+			aes_ctr_mt_192 = EVP_CIPHER_fetch(NULL,
+			    "aes_ctr_mt_192", NULL);
+			aes_ctr_mt_256 = EVP_CIPHER_fetch(NULL,
+			    "aes_ctr_mt_256", NULL);
 		}
 
 		if (cipher->key_len == 32)
@@ -593,8 +595,9 @@ cipher_free(struct sshcipher_ctx *cc)
 #ifdef WITH_OPENSSL
 	EVP_CIPHER_CTX_free(cc->evp);
 	cc->evp = NULL;
-	/* aes_ctr_mt EVP_CIPHER is a singleton in cipher-ctr-mt.c,
-	 * no per-connection free needed. */
+	/* HPN: the aes_ctr_mt EVP_CIPHER lives for the whole process, in
+	 * evp_aes_ctr_mt (cipher-ctr-mt.c) under OpenSSL 1.1 and in
+	 * cipher_init under OpenSSL 3, so it is not freed here. */
 #endif
 	freezero(cc, sizeof(*cc));
 }

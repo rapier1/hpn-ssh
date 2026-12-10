@@ -3029,7 +3029,8 @@ localonly:
 	tcpi_len = sizeof(local_tcp_info);
 	if ((r = getsockopt(sock_in, IPPROTO_TCP, TCP_INFO, (void *)&local_tcp_info,
 			    &tcpi_len)) != 0){
-		error("Could not read tcp_info from socket");
+		error("Could not read tcp_info from socket: %s",
+		    strerror(errno));
 		fclose(localfptr);
 		goto out;
 	}
