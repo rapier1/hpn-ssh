@@ -2455,8 +2455,8 @@ ssh_packet_bulk_write_limit(struct ssh *ssh)
 	return limit;
 }
 
-/* HPN: let the bulk write limit follow SO_SNDBUF. ssh.c and serverloop.c
- * call it when they enable the dynamic window. */
+/* HPN: let the bulk write limit follow SO_SNDBUF. ssh.c, mux.c and
+ * serverloop.c call it when they enable the dynamic window. */
 void
 ssh_packet_enable_hpn_bulk(struct ssh *ssh)
 {
