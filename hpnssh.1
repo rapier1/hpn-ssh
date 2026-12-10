@@ -64,6 +64,7 @@
 .Op Fl S Ar ctl_path
 .Op Fl W Ar host : Ns Ar port
 .Op Fl w Ar local_tun Ns Op : Ns Ar remote_tun
+.Op Fl z Ar zstd_level
 .Ar destination
 .Op Ar command Op Ar argument ...
 .Nm
@@ -172,11 +173,11 @@ configuration files; see the
 option in
 .Xr ssh_config 5 .
 .Pp
-.It Fl z Ar level
+.It Fl z Ar zstd_level
 Request zstd transport compression
 .Pq Cm zstd@hpnssh.org
 at the given
-.Ar level
+.Ar zstd_level
 .Pq 1 No fastest to No 19 No best
 for both directions of the connection.
 This is a faster alternative to

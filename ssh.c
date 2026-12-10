@@ -176,7 +176,7 @@ usage(void)
 "              [-J destination] [-L address] [-l login_name] [-m mac_spec]\n"
 "              [-O ctl_cmd] [-o option] [-P tag] [-p port] [-R address]\n"
 "              [-S ctl_path] [-W host:port] [-w local_tun[:remote_tun]]\n"
-"              destination [command [argument ...]]\n"
+"              [-z zstd level] destination [command [argument ...]]\n"
 "       hpnssh [-Q query_option]\n"
 	);
 	exit(255);
@@ -1293,8 +1293,8 @@ main(int ac, char **av)
 	 * list.  Requesting both is contradictory - refuse rather than
 	 * pick one. */
 	if (options.zstd_level > 0 && options.compression > 0)
-		fatal("-z (zstd) and -C (zlib compression) are "
-		    "mutually exclusive");
+		fatal("zstd (-z or ZstdLevel) and zlib compression (-C or "
+		    "Compression) are mutually exclusive");
 #ifndef HAVE_LIBZSTD
 	/* HPN: without libzstd the KEX can never pick zstd@hpnssh.org, so a
 	 * requested level could only fail there. Refuse it here instead. */
