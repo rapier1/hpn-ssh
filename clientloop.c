@@ -3005,8 +3005,8 @@ client_process_request_metrics (struct ssh *ssh, int type, u_int32_t seq, void *
 
 	/* got the remote data, now get the local */
 localonly:
-/* TCP_INFO is defined in metrics.h*/
-#if !defined TCP_INFO
+/* HPN_HAVE_TCP_INFO is defined in metrics.h */
+#if !defined HPN_HAVE_TCP_INFO
 	if (local_no_poll_flag == 0) {
 		error("Local host does not support metric polling. Remote data only.");
 		local_no_poll_flag = 1;
@@ -3052,7 +3052,7 @@ localonly:
 	fprintf(localfptr, "%s, ", timestamp);
 	fprintf(localfptr, "%s\n", metricsstring);
 	fclose (localfptr);
-#endif /* TCP_INFO */
+#endif /* HPN_HAVE_TCP_INFO */
 out:
 	binn_free(metricsobj);
 	free(metricsstring);

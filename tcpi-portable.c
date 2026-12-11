@@ -129,20 +129,6 @@ tcpi_portable_get(int fd, struct tcpi_portable *out)
 
 #else  /* Linux / BSD via struct tcp_info */
 
-/* True when getsockopt wrote field in full. getsockopt copies the shorter
- * of our struct and the kernel's, and stores the length it wrote in len.
- * This runtime check, not the build-time LINUX_VERSION_CODE gates below,
- * is what keeps the reader right in a packaged binary, which is built
- * against one kernel's headers and usually runs on an older kernel. The
- * #if only proves the field is in the header we built against. Because
- * the struct is zeroed first, an unwritten field reads as 0, and without
- * this check that 0 would pass for a real value and set its avail bit.
- * offsetof and sizeof do not work on bitfields, so a group that holds a
- * bitfield is gated on a plain field of the same kernel version. */
-#define TCPI_FIELD_IN(len, field)					\
-	((len) >= (socklen_t)(offsetof(struct tcp_info, field) +	\
-	    sizeof(((const struct tcp_info *)0)->field)))
-
 /* Linux and the BSDs: read struct tcp_info into struct tcpi_portable. */
 int
 tcpi_portable_get(int fd, struct tcpi_portable *out)

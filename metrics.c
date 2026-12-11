@@ -23,36 +23,15 @@
 #include <stdio.h>
 #include <stddef.h>		/* offsetof for the TCPI_FIELD_IN length gate */
 #include <sys/utsname.h>	/* uname for the runtime kernel version stamp */
+#include <stdarg.h>		/* va_list for metrics_append */
 
-/* kernel version macro moved to defines.h */
+/* KERNEL_VERSION() and TCPI_FIELD_IN() are in defines.h */
 
-/*
- * A tcp_info field is genuinely present only if getsockopt wrote at least
- * through its last byte.  getsockopt returns min(our_buffer, kernel_struct)
- * and writes the real length back into the socklen_t (value-result).  This
- * runtime gate -- not the build-time LINUX_VERSION_CODE #if below -- is what
- * makes serialization correct under binary distribution: a packaged binary is
- * built against one kernel's headers but runs on whatever kernel the user has,
- * which is usually older and almost never the same.  The compile-time #if only
- * proves the field exists in the header we built against; it says nothing about
- * the running kernel.  Mirrors the gate in tcpi-portable.c.
- *
- * offsetof/sizeof do not work on bitfield members, so a group that contains a
- * bitfield gates on a normal sibling field from the same kernel version.
- */
-#ifdef TCP_INFO
-#define TCPI_FIELD_IN(len, field)					\
-	((len) >= (socklen_t)(offsetof(struct tcp_info, field) +	\
-	    sizeof(((const struct tcp_info *)0)->field)))
-#endif
-
-/*
- * The running kernel's version as a KERNEL_VERSION() code, parsed from the
- * uname(2) release string.  Replaces the old LINUX_VERSION_CODE stamp, which
- * recorded the BUILD kernel.  Returns 0 if the release does not parse; the
- * reader treats a missing/0 stamp harmlessly because read-back is keyed on
- * field presence, not on this value.
- */
+/* The running kernel's version as a KERNEL_VERSION() code, parsed from the
+ * uname(2) release string. This is the kernel the binary runs on, not the
+ * one it was built against. Returns 0 if the release does not parse. The
+ * reader treats a missing or 0 stamp harmlessly, because read-back is
+ * keyed on field presence, not on this value. */
 static unsigned int
 metrics_runtime_kernel_version(const char *release)
 {
@@ -70,14 +49,12 @@ metrics_runtime_kernel_version(const char *release)
 #endif
 }
 
-/*
- * Read-back and the column header are driven purely by which keys a record
- * contains, not by any kernel-version comparison.  The writer only emits a
- * post-3.15 field when the producing kernel actually returned it, so key
- * presence is the authoritative gate -- and because binn is self-describing by
- * key name (independent of struct layout), a record produced by a remote host
- * on a different kernel still reads correctly.
- */
+/* Read-back and the column header are driven purely by which keys a
+ * record contains, not by any kernel-version comparison. The writer only
+ * emits a post-3.15 field when the producing kernel actually returned it,
+ * so key presence is the authoritative gate. Because binn is
+ * self-describing by key name, independent of struct layout, a record
+ * produced by a remote host on a different kernel still reads correctly. */
 static int
 metrics_has(void *binnobj, const char *key)
 {
@@ -87,13 +64,13 @@ metrics_has(void *binnobj, const char *key)
 }
 
 /* add the information from the tcp_info struct to the
- * serialized binary object
- */
+ * serialized binary object */
 void
 metrics_write_binn_object(struct tcp_info *data, socklen_t tilen,
-			  struct binn_struct *binnobj) {
-#if !defined TCP_INFO
-	/*tcp info isn't supported on this system */
+    struct binn_struct *binnobj)
+{
+#if !defined HPN_HAVE_TCP_INFO
+	/* tcp info isn't supported on this system */
 	return;
 #else
 
@@ -101,13 +78,11 @@ metrics_write_binn_object(struct tcp_info *data, socklen_t tilen,
  * these measurements existed in previous kernels but the oldest this
  * is going to support is 3.7.0. We do need to store the kernel version as well */
 
-	/*
-	 * Stamp the record with the RUNNING kernel, not the build kernel.
+	/* Stamp the record with the running kernel, not the build kernel.
 	 * uname(2) gives a human-readable release string and the version code
-	 * we parse from it; tilen (the getsockopt value-result length) records
-	 * exactly how many bytes this kernel returned.  These are diagnostic
-	 * metadata -- read-back gates on key presence, not on the version.
-	 */
+	 * we parse from it. tilen, the getsockopt value-result length, records
+	 * exactly how many bytes this kernel returned. These are diagnostic
+	 * metadata. Read-back gates on key presence, not on the version. */
 	{
 		struct utsname uts;
 
@@ -207,14 +182,8 @@ metrics_write_binn_object(struct tcp_info *data, socklen_t tilen,
 			       data->__tcpi_fackets);
 	binn_object_set_uint32(binnobj, "tcpi_lost",
 			       data->__tcpi_lost);
-	binn_object_set_uint32(binnobj, "tcpi_last_ack_sent",
-			       data->__tcpi_last_ack_sent);
 	binn_object_set_uint32(binnobj, "tcpi_unacked",
 			       data->__tcpi_unacked);
-	binn_object_set_uint32(binnobj, "tcpi_last_data_sent",
-			       data->__tcpi_last_data_sent);
-	binn_object_set_uint32(binnobj, "tcpi_last_ack_recv",
-			       data->__tcpi_last_ack_recv);
 	binn_object_set_uint32(binnobj, "tcpi_reordering",
 			       data->__tcpi_reordering);
 	binn_object_set_uint32(binnobj, "tcpi_advmss",
@@ -225,9 +194,27 @@ metrics_write_binn_object(struct tcp_info *data, socklen_t tilen,
 			       data->__tcpi_ato);
 	binn_object_set_uint32(binnobj, "tcpi_rcv_rtt",
 			       data->__tcpi_rcv_rtt);
+	/* OpenBSD fills the send and ack timers. FreeBSD and NetBSD only
+	 * have placeholders for them. */
+#ifdef __OpenBSD__
+	binn_object_set_uint32(binnobj, "tcpi_last_ack_sent",
+			       data->tcpi_last_ack_sent);
+	binn_object_set_uint32(binnobj, "tcpi_last_data_sent",
+			       data->tcpi_last_data_sent);
+	binn_object_set_uint32(binnobj, "tcpi_last_ack_recv",
+			       data->tcpi_last_ack_recv);
+#else
+	binn_object_set_uint32(binnobj, "tcpi_last_ack_sent",
+			       data->__tcpi_last_ack_sent);
+	binn_object_set_uint32(binnobj, "tcpi_last_data_sent",
+			       data->__tcpi_last_data_sent);
+	binn_object_set_uint32(binnobj, "tcpi_last_ack_recv",
+			       data->__tcpi_last_ack_recv);
+#endif
 #endif
 
-/* Under BSD snd_rexmitpack is the same as linux total_retrans*/
+/* Under BSD snd_rexmitpack is the same as linux total_retrans. On OpenBSD
+ * it reads 0 unless the process is privileged. */
 #ifdef __linux__
 	binn_object_set_uint32(binnobj, "tcpi_total_retrans",
 			       data->tcpi_total_retrans);
@@ -236,15 +223,13 @@ metrics_write_binn_object(struct tcp_info *data, socklen_t tilen,
 			       data->tcpi_snd_rexmitpack);
 #endif
 
-/*
- * Modern FreeBSD / OpenBSD tcp_info extensions.  BSD has no version macro, so
- * each field is gated by an autoconf member check (compile: does THIS
- * platform's struct define it -- FreeBSD and OpenBSD diverge) plus the runtime
- * TCPI_FIELD_IN length gate.  Wrapped #ifndef __linux__ because
- * delivered_ce/received_ce also exist on Linux, where the version groups below
- * already emit them.  On OpenBSD these extension fields read 0 for an
- * unprivileged caller (the kernel only fills them for privileged sockets).
- */
+/* Modern FreeBSD and OpenBSD tcp_info extensions. BSD has no version
+ * macro, so each field is gated by an autoconf member check, since FreeBSD
+ * and OpenBSD define different fields, plus the runtime TCPI_FIELD_IN
+ * length gate. Wrapped #ifndef __linux__ because delivered_ce and
+ * received_ce also exist on Linux, where the version groups below already
+ * emit them. On OpenBSD these extension fields read 0 unless the process
+ * is privileged. */
 #ifndef __linux__
 	/* FreeBSD AccECN + tail-loss-probe + SACK telemetry. */
 #ifdef HAVE_STRUCT_TCP_INFO_TCPI_DELIVERED_CE
@@ -352,11 +337,12 @@ metrics_write_binn_object(struct tcp_info *data, socklen_t tilen,
 #endif
 #endif /* !__linux__ */
 
-/* The last section are for kernel specific metrics in linux.  The outer #if
- * is the COMPILE gate (the member exists in the header we built against); the
- * inner TCPI_FIELD_IN is the RUNTIME gate (the running kernel actually returned
- * it).  Both are needed: the #if lets the code compile, the runtime gate keeps
- * us from serializing uninitialized struct tail as data on an older kernel. */
+/* The last section is for kernel specific metrics in Linux. The outer #if
+ * is the compile gate: the member exists in the header we built against.
+ * The inner TCPI_FIELD_IN is the runtime gate: the running kernel actually
+ * returned it. Both are needed. The #if lets the code compile, and the
+ * runtime gate keeps the zeroed struct tail of an older kernel from being
+ * serialized as real values. */
 #ifdef __linux__
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(3,15,0)
 	if (TCPI_FIELD_IN(tilen, tcpi_pacing_rate)) {
@@ -398,7 +384,7 @@ metrics_write_binn_object(struct tcp_info *data, socklen_t tilen,
 	}
 #endif
 
-	/* delivery_rate_app_limited is a bitfield; gate on its u64 sibling. */
+	/* delivery_rate_app_limited is a bitfield. Gate on its u64 sibling. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4,9,0)
 	if (TCPI_FIELD_IN(tilen, tcpi_delivery_rate)) {
 		binn_object_set_uint8(binnobj, "tcpi_delivery_rate_app_limited",
@@ -450,10 +436,11 @@ metrics_write_binn_object(struct tcp_info *data, socklen_t tilen,
 	}
 #endif
 
-	/* fastopen_client_fail (5.5) is 2 bits packed into the SAME __u8 as
+	/* fastopen_client_fail (5.5) is 2 bits packed into the same __u8 as
 	 * delivery_rate_app_limited (4.9), so it grew the struct by 0 bytes and
-	 * cannot be length-detected on its own; gate it on that 4.9 byte.  It
-	 * reads 0 on 4.9-5.4 kernels (spare bits), meaningful on 5.5+. */
+	 * cannot be length-detected on its own. Gate it on the 4.9 group
+	 * through tcpi_delivery_rate. It reads 0 on 4.9-5.4 kernels (spare
+	 * bits), and is meaningful on 5.5+. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5,5,0)
 	if (TCPI_FIELD_IN(tilen, tcpi_delivery_rate)) {
 		binn_object_set_uint8(binnobj, "tcpi_fastopen_client_fail",
@@ -482,10 +469,10 @@ metrics_write_binn_object(struct tcp_info *data, socklen_t tilen,
 #endif
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6,18,0)
-	/* accecn_fail_mode/accecn_opt_seen are bitfields (offsetof/sizeof are
-	 * invalid on them), so gate on received_ce_bytes -- the last non-bitfield
-	 * 6.18 member.  The bitfields ride the same struct version, so they are
-	 * present whenever received_ce_bytes is. */
+	/* accecn_fail_mode and accecn_opt_seen are bitfields, which offsetof
+	 * and sizeof cannot take, so gate on received_ce_bytes, the last
+	 * non-bitfield 6.18 member. The bitfields ride the same struct version,
+	 * so they are present whenever received_ce_bytes is. */
 	if (TCPI_FIELD_IN(tilen, tcpi_received_ce_bytes)) {
 		binn_object_set_uint32(binnobj, "tcpi_received_ce",
 				       data->tcpi_received_ce);
@@ -507,251 +494,228 @@ metrics_write_binn_object(struct tcp_info *data, socklen_t tilen,
 				       data->tcpi_accecn_opt_seen);
 	}
 #endif
-#endif /*endif for #ifdef __linux__ */
-#endif /*endif for TCP_INFO */
+#endif /* __linux__ */
+#endif /* HPN_HAVE_TCP_INFO */
+}
+
+/* Append to output, a METRICS_STRING_LEN buffer. *len is the length
+ * written so far, and once the buffer is full further appends are
+ * dropped instead of overrunning it. */
+static void
+metrics_append(char *output, int *len, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+
+static void
+metrics_append(char *output, int *len, const char *fmt, ...)
+{
+	va_list ap;
+	int n;
+
+	if (*len < 0 || *len >= METRICS_STRING_LEN)
+		return;
+	va_start(ap, fmt);
+	n = vsnprintf(output + *len, METRICS_STRING_LEN - *len, fmt, ap);
+	va_end(ap);
+	if (n > 0)
+		*len += n;
 }
 
 /* this reads out the tcp_info binn object and formats it into a single line
  * the object will not necessarily have all of the elements. If it's empty it
- * current just spits out 0. This isn't optimal as 0 can also be a valid value */
+ * currently just spits out 0. This isn't optimal as 0 can also be a valid
+ * value */
 void
-metrics_read_binn_object (void *binnobj, char *output) {
+metrics_read_binn_object(void *binnobj, char *output)
+{
 	int len = 0;
-	int buflen = METRICS_STRING_LEN;
+
 	if (binnobj == NULL) {
 		fprintf(stderr, "Metric polling returned bad data.\n");
 		return;
 	}
 
 	/* base set of metrics */
-	len = snprintf(output, buflen, "%u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u",
-		       binn_object_uint8(binnobj, "tcpi_state"),
-		       binn_object_uint8(binnobj, "tcpi_ca_state"),
-		       binn_object_uint8(binnobj, "tcpi_retransmits"),
-		       binn_object_uint8(binnobj, "tcpi_probes"),
-		       binn_object_uint8(binnobj, "tcpi_backoff"),
-		       binn_object_uint8(binnobj, "tcpi_options"),
-		       binn_object_uint8(binnobj, "tcpi_snd_wscale"),
-		       binn_object_uint8(binnobj, "tcpi_rcv_wscale"),
-		       binn_object_uint32(binnobj, "tcpi_rto"),
-		       binn_object_uint32(binnobj, "tcpi_ato"),
-		       binn_object_uint32(binnobj, "tcpi_snd_mss"),
-		       binn_object_uint32(binnobj, "tcpi_rcv_mss"),
-		       binn_object_uint32(binnobj, "tcpi_unacked"),
-		       binn_object_uint32(binnobj, "tcpi_sacked"),
-		       binn_object_uint32(binnobj, "tcpi_lost"),
-		       binn_object_uint32(binnobj, "tcpi_retrans"),
-		       binn_object_uint32(binnobj, "tcpi_fackets"),
-		       binn_object_uint32(binnobj, "tcpi_last_data_sent"),
-		       binn_object_uint32(binnobj, "tcpi_last_ack_sent"),
-		       binn_object_uint32(binnobj, "tcpi_last_data_recv"),
-		       binn_object_uint32(binnobj, "tcpi_last_ack_recv"),
-		       binn_object_uint32(binnobj, "tcpi_pmtu"),
-		       binn_object_uint32(binnobj, "tcpi_rcv_ssthresh"),
-		       binn_object_uint32(binnobj, "tcpi_rtt"),
-		       binn_object_uint32(binnobj, "tcpi_rttvar"),
-		       binn_object_uint32(binnobj, "tcpi_snd_ssthresh"),
-		       binn_object_uint32(binnobj, "tcpi_snd_cwnd"),
-		       binn_object_uint32(binnobj, "tcpi_advmss"),
-		       binn_object_uint32(binnobj, "tcpi_reordering"),
-		       binn_object_uint32(binnobj, "tcpi_rcv_rtt"),
-		       binn_object_uint32(binnobj, "tcpi_rcv_space"),
-		       binn_object_uint32(binnobj, "tcpi_total_retrans")
-		);
+	metrics_append(output, &len, "%u, %u, %u, %u, %u, %u, %u, %u, %u, %u, "
+	    "%u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, %u, "
+	    "%u, %u, %u, %u, %u, %u",
+	    binn_object_uint8(binnobj, "tcpi_state"),
+	    binn_object_uint8(binnobj, "tcpi_ca_state"),
+	    binn_object_uint8(binnobj, "tcpi_retransmits"),
+	    binn_object_uint8(binnobj, "tcpi_probes"),
+	    binn_object_uint8(binnobj, "tcpi_backoff"),
+	    binn_object_uint8(binnobj, "tcpi_options"),
+	    binn_object_uint8(binnobj, "tcpi_snd_wscale"),
+	    binn_object_uint8(binnobj, "tcpi_rcv_wscale"),
+	    binn_object_uint32(binnobj, "tcpi_rto"),
+	    binn_object_uint32(binnobj, "tcpi_ato"),
+	    binn_object_uint32(binnobj, "tcpi_snd_mss"),
+	    binn_object_uint32(binnobj, "tcpi_rcv_mss"),
+	    binn_object_uint32(binnobj, "tcpi_unacked"),
+	    binn_object_uint32(binnobj, "tcpi_sacked"),
+	    binn_object_uint32(binnobj, "tcpi_lost"),
+	    binn_object_uint32(binnobj, "tcpi_retrans"),
+	    binn_object_uint32(binnobj, "tcpi_fackets"),
+	    binn_object_uint32(binnobj, "tcpi_last_data_sent"),
+	    binn_object_uint32(binnobj, "tcpi_last_ack_sent"),
+	    binn_object_uint32(binnobj, "tcpi_last_data_recv"),
+	    binn_object_uint32(binnobj, "tcpi_last_ack_recv"),
+	    binn_object_uint32(binnobj, "tcpi_pmtu"),
+	    binn_object_uint32(binnobj, "tcpi_rcv_ssthresh"),
+	    binn_object_uint32(binnobj, "tcpi_rtt"),
+	    binn_object_uint32(binnobj, "tcpi_rttvar"),
+	    binn_object_uint32(binnobj, "tcpi_snd_ssthresh"),
+	    binn_object_uint32(binnobj, "tcpi_snd_cwnd"),
+	    binn_object_uint32(binnobj, "tcpi_advmss"),
+	    binn_object_uint32(binnobj, "tcpi_reordering"),
+	    binn_object_uint32(binnobj, "tcpi_rcv_rtt"),
+	    binn_object_uint32(binnobj, "tcpi_rcv_space"),
+	    binn_object_uint32(binnobj, "tcpi_total_retrans"));
 
-	/*
-	 * Append the post-3.15 fields this record actually carries, keyed on
-	 * which keys are present (see metrics_has).  No kernel-version compare:
-	 * correct regardless of the local build kernel, and correct for a record
-	 * produced by a remote host on a different kernel.  Column order MUST
-	 * match metrics_print_header().
-	 */
-	if (metrics_has(binnobj, "tcpi_max_pacing_rate")) {
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %llu, %llu",
-				binn_object_uint64(binnobj, "tcpi_max_pacing_rate"),
-				binn_object_uint64(binnobj, "tcpi_pacing_rate")
-			);
-	}
+	/* Append the post-3.15 fields this record actually carries, keyed on
+	 * which keys are present (see metrics_has). No kernel-version compare,
+	 * so it is correct regardless of the local build kernel, and correct
+	 * for a record produced by a remote host on a different kernel. Column
+	 * order must match metrics_print_header(). */
+	if (metrics_has(binnobj, "tcpi_max_pacing_rate"))
+		metrics_append(output, &len, ", %llu, %llu",
+		    binn_object_uint64(binnobj, "tcpi_max_pacing_rate"),
+		    binn_object_uint64(binnobj, "tcpi_pacing_rate"));
+	if (metrics_has(binnobj, "tcpi_bytes_acked"))
+		metrics_append(output, &len, ", %llu, %llu",
+		    binn_object_uint64(binnobj, "tcpi_bytes_acked"),
+		    binn_object_uint64(binnobj, "tcpi_bytes_received"));
+	if (metrics_has(binnobj, "tcpi_segs_in"))
+		metrics_append(output, &len, ", %u, %u",
+		    binn_object_uint32(binnobj, "tcpi_segs_in"),
+		    binn_object_uint32(binnobj, "tcpi_segs_out"));
+	if (metrics_has(binnobj, "tcpi_notsent_bytes"))
+		metrics_append(output, &len, ", %u, %u, %u, %u",
+		    binn_object_uint32(binnobj, "tcpi_notsent_bytes"),
+		    binn_object_uint32(binnobj, "tcpi_min_rtt"),
+		    binn_object_uint32(binnobj, "tcpi_data_segs_in"),
+		    binn_object_uint32(binnobj, "tcpi_data_segs_out"));
+	if (metrics_has(binnobj, "tcpi_delivery_rate_app_limited"))
+		metrics_append(output, &len, ", %u, %llu",
+		    binn_object_uint8(binnobj, "tcpi_delivery_rate_app_limited"),
+		    binn_object_uint64(binnobj, "tcpi_delivery_rate"));
+	if (metrics_has(binnobj, "tcpi_busy_time"))
+		metrics_append(output, &len, ", %llu, %llu, %llu",
+		    binn_object_uint64(binnobj, "tcpi_busy_time"),
+		    binn_object_uint64(binnobj, "tcpi_sndbuf_limited"),
+		    binn_object_uint64(binnobj, "tcpi_rwnd_limited"));
+	if (metrics_has(binnobj, "tcpi_delivered"))
+		metrics_append(output, &len, ", %u",
+		    binn_object_uint32(binnobj, "tcpi_delivered"));
+	/* delivered_ce is per-key. Linux emits it with tcpi_delivered (4.18)
+	 * and FreeBSD emits it standalone, the same column either way. */
+	if (metrics_has(binnobj, "tcpi_delivered_ce"))
+		metrics_append(output, &len, ", %u",
+		    binn_object_uint32(binnobj, "tcpi_delivered_ce"));
+	if (metrics_has(binnobj, "tcpi_bytes_sent"))
+		metrics_append(output, &len, ", %llu, %llu, %u, %u",
+		    binn_object_uint64(binnobj, "tcpi_bytes_sent"),
+		    binn_object_uint64(binnobj, "tcpi_bytes_retrans"),
+		    binn_object_uint32(binnobj, "tcpi_dsack_dups"),
+		    binn_object_uint32(binnobj, "tcpi_reord_seen"));
+	if (metrics_has(binnobj, "tcpi_snd_wnd"))
+		metrics_append(output, &len, ", %u, %u",
+		    binn_object_uint32(binnobj, "tcpi_snd_wnd"),
+		    binn_object_uint32(binnobj, "tcpi_rcv_ooopack"));
+	if (metrics_has(binnobj, "tcpi_fastopen_client_fail"))
+		metrics_append(output, &len, ", %u",
+		    binn_object_uint8(binnobj, "tcpi_fastopen_client_fail"));
+	if (metrics_has(binnobj, "tcpi_rcv_wnd"))
+		metrics_append(output, &len, ", %u, %u",
+		    binn_object_uint32(binnobj, "tcpi_rcv_wnd"),
+		    binn_object_uint32(binnobj, "tcpi_rehash"));
+	if (metrics_has(binnobj, "tcpi_total_rto"))
+		metrics_append(output, &len, ", %u, %u, %u",
+		    binn_object_uint16(binnobj, "tcpi_total_rto"),
+		    binn_object_uint16(binnobj, "tcpi_total_rto_recoveries"),
+		    binn_object_uint32(binnobj, "tcpi_total_rto_time"));
+	/* received_ce is per-key. Linux emits it with the AccECN block (6.18)
+	 * and FreeBSD emits it standalone, the same column either way. */
+	if (metrics_has(binnobj, "tcpi_received_ce"))
+		metrics_append(output, &len, ", %u",
+		    binn_object_uint32(binnobj, "tcpi_received_ce"));
+	/* The rest of the Linux 6.18 AccECN block, gated on a 6.18-only key so
+	 * it does not fire for a FreeBSD record that only carries
+	 * received_ce. */
+	if (metrics_has(binnobj, "tcpi_accecn_opt_seen"))
+		metrics_append(output, &len,
+		    ", %u, %u, %u, %u, %u, %u, %u, %u",
+		    binn_object_uint32(binnobj, "tcpi_delivered_e1_bytes"),
+		    binn_object_uint32(binnobj, "tcpi_delivered_e0_bytes"),
+		    binn_object_uint32(binnobj, "tcpi_delivered_ce_bytes"),
+		    binn_object_uint32(binnobj, "tcpi_received_e1_bytes"),
+		    binn_object_uint32(binnobj, "tcpi_received_e0_bytes"),
+		    binn_object_uint32(binnobj, "tcpi_received_ce_bytes"),
+		    binn_object_uint16(binnobj, "tcpi_accecn_fail_mode"),
+		    binn_object_uint16(binnobj, "tcpi_accecn_opt_seen"));
 
-	if (metrics_has(binnobj, "tcpi_bytes_acked")) {
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %llu, %llu",
-				binn_object_uint64(binnobj, "tcpi_bytes_acked"),
-				binn_object_uint64(binnobj, "tcpi_bytes_received")
-			);
-	}
-
-	if (metrics_has(binnobj, "tcpi_segs_in")) {
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u, %u",
-				binn_object_uint32(binnobj, "tcpi_segs_in"),
-				binn_object_uint32(binnobj, "tcpi_segs_out")
-			);
-	}
-
-	if (metrics_has(binnobj, "tcpi_notsent_bytes")) {
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u, %u, %u, %u",
-				binn_object_uint32(binnobj, "tcpi_notsent_bytes"),
-				binn_object_uint32(binnobj, "tcpi_min_rtt"),
-				binn_object_uint32(binnobj, "tcpi_data_segs_in"),
-				binn_object_uint32(binnobj, "tcpi_data_segs_out")
-			);
-	}
-
-	if (metrics_has(binnobj, "tcpi_delivery_rate_app_limited")) {
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u, %llu",
-				binn_object_uint8(binnobj, "tcpi_delivery_rate_app_limited"),
-				binn_object_uint64(binnobj, "tcpi_delivery_rate")
-			);
-	}
-
-	if (metrics_has(binnobj, "tcpi_busy_time")) {
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %llu, %llu, %llu",
-				binn_object_uint64(binnobj, "tcpi_busy_time"),
-				binn_object_uint64(binnobj, "tcpi_sndbuf_limited"),
-				binn_object_uint64(binnobj, "tcpi_rwnd_limited")
-			);
-	}
-
-	if (metrics_has(binnobj, "tcpi_delivered")) {
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u",
-				binn_object_uint32(binnobj, "tcpi_delivered")
-			);
-	}
-
-	/* delivered_ce is per-key: Linux emits it with tcpi_delivered (4.18),
-	 * FreeBSD emits it standalone -- same column either way. */
-	if (metrics_has(binnobj, "tcpi_delivered_ce")) {
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u",
-				binn_object_uint32(binnobj, "tcpi_delivered_ce")
-			);
-	}
-
-	if (metrics_has(binnobj, "tcpi_bytes_sent")) {
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %llu, %llu, %u, %u",
-				binn_object_uint64(binnobj, "tcpi_bytes_sent"),
-				binn_object_uint64(binnobj, "tcpi_bytes_retrans"),
-				binn_object_uint32(binnobj, "tcpi_dsack_dups"),
-				binn_object_uint32(binnobj, "tcpi_reord_seen")
-			);
-	}
-
-	if (metrics_has(binnobj, "tcpi_snd_wnd")) {
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u, %u",
-				binn_object_uint32(binnobj, "tcpi_snd_wnd"),
-				binn_object_uint32(binnobj, "tcpi_rcv_ooopack")
-			);
-	}
-
-	if (metrics_has(binnobj, "tcpi_fastopen_client_fail")) {
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u",
-				binn_object_uint8(binnobj, "tcpi_fastopen_client_fail")
-			);
-	}
-
-	if (metrics_has(binnobj, "tcpi_rcv_wnd")) {
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u, %u",
-				binn_object_uint32(binnobj, "tcpi_rcv_wnd"),
-				binn_object_uint32(binnobj, "tcpi_rehash")
-			);
-	}
-
-	if (metrics_has(binnobj, "tcpi_total_rto")) {
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u, %u, %u",
-				binn_object_uint16(binnobj, "tcpi_total_rto"),
-				binn_object_uint16(binnobj, "tcpi_total_rto_recoveries"),
-				binn_object_uint32(binnobj, "tcpi_total_rto_time")
-			);
-	}
-
-	/* received_ce is per-key: Linux emits it with the AccECN block (6.18),
-	 * FreeBSD emits it standalone -- same column either way. */
-	if (metrics_has(binnobj, "tcpi_received_ce")) {
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u",
-				binn_object_uint32(binnobj, "tcpi_received_ce")
-			);
-	}
-
-	/* The rest of the Linux 6.18 AccECN block; gated on a 6.18-only key so
-	 * it does not fire for a FreeBSD record that only carries received_ce. */
-	if (metrics_has(binnobj, "tcpi_accecn_opt_seen")) {
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0),
-				", %u, %u, %u, %u, %u, %u, %u, %u",
-				binn_object_uint32(binnobj, "tcpi_delivered_e1_bytes"),
-				binn_object_uint32(binnobj, "tcpi_delivered_e0_bytes"),
-				binn_object_uint32(binnobj, "tcpi_delivered_ce_bytes"),
-				binn_object_uint32(binnobj, "tcpi_received_e1_bytes"),
-				binn_object_uint32(binnobj, "tcpi_received_e0_bytes"),
-				binn_object_uint32(binnobj, "tcpi_received_ce_bytes"),
-				binn_object_uint16(binnobj, "tcpi_accecn_fail_mode"),
-				binn_object_uint16(binnobj, "tcpi_accecn_opt_seen")
-			);
-	}
-
-	/*
-	 * FreeBSD / OpenBSD tcp_info extensions (per-key; absent on Linux
-	 * records, so these add no columns there).  Order MUST match
-	 * metrics_print_header().
-	 */
+	/* FreeBSD and OpenBSD tcp_info extensions, per-key. They are absent
+	 * from Linux records, so they add no columns there. Order must match
+	 * metrics_print_header(). */
 	if (metrics_has(binnobj, "tcpi_total_tlp"))
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u",
-				binn_object_uint32(binnobj, "tcpi_total_tlp"));
+		metrics_append(output, &len, ", %u",
+		    binn_object_uint32(binnobj, "tcpi_total_tlp"));
 	if (metrics_has(binnobj, "tcpi_total_tlp_bytes"))
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %llu",
-				binn_object_uint64(binnobj, "tcpi_total_tlp_bytes"));
+		metrics_append(output, &len, ", %llu",
+		    binn_object_uint64(binnobj, "tcpi_total_tlp_bytes"));
 	if (metrics_has(binnobj, "tcpi_rcv_numsacks"))
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u",
-				binn_object_uint32(binnobj, "tcpi_rcv_numsacks"));
+		metrics_append(output, &len, ", %u",
+		    binn_object_uint32(binnobj, "tcpi_rcv_numsacks"));
 	if (metrics_has(binnobj, "tcpi_dupacks"))
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u",
-				binn_object_uint32(binnobj, "tcpi_dupacks"));
+		metrics_append(output, &len, ", %u",
+		    binn_object_uint32(binnobj, "tcpi_dupacks"));
 	if (metrics_has(binnobj, "tcpi_max_sndwnd"))
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u",
-				binn_object_uint32(binnobj, "tcpi_max_sndwnd"));
+		metrics_append(output, &len, ", %u",
+		    binn_object_uint32(binnobj, "tcpi_max_sndwnd"));
 	if (metrics_has(binnobj, "tcpi_rttmin"))
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u",
-				binn_object_uint32(binnobj, "tcpi_rttmin"));
+		metrics_append(output, &len, ", %u",
+		    binn_object_uint32(binnobj, "tcpi_rttmin"));
 	if (metrics_has(binnobj, "tcpi_rcv_adv"))
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u",
-				binn_object_uint32(binnobj, "tcpi_rcv_adv"));
+		metrics_append(output, &len, ", %u",
+		    binn_object_uint32(binnobj, "tcpi_rcv_adv"));
 	if (metrics_has(binnobj, "tcpi_ts_recent"))
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u",
-				binn_object_uint32(binnobj, "tcpi_ts_recent"));
+		metrics_append(output, &len, ", %u",
+		    binn_object_uint32(binnobj, "tcpi_ts_recent"));
 	if (metrics_has(binnobj, "tcpi_rfbuf_cnt"))
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u",
-				binn_object_uint32(binnobj, "tcpi_rfbuf_cnt"));
+		metrics_append(output, &len, ", %u",
+		    binn_object_uint32(binnobj, "tcpi_rfbuf_cnt"));
 	if (metrics_has(binnobj, "tcpi_rfbuf_ts"))
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u",
-				binn_object_uint32(binnobj, "tcpi_rfbuf_ts"));
+		metrics_append(output, &len, ", %u",
+		    binn_object_uint32(binnobj, "tcpi_rfbuf_ts"));
 	if (metrics_has(binnobj, "tcpi_so_rcv_sb_cc"))
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u, %u, %u, %u",
-				binn_object_uint32(binnobj, "tcpi_so_rcv_sb_cc"),
-				binn_object_uint32(binnobj, "tcpi_so_rcv_sb_hiwat"),
-				binn_object_uint32(binnobj, "tcpi_so_rcv_sb_lowat"),
-				binn_object_uint32(binnobj, "tcpi_so_rcv_sb_wat"));
+		metrics_append(output, &len, ", %u, %u, %u, %u",
+		    binn_object_uint32(binnobj, "tcpi_so_rcv_sb_cc"),
+		    binn_object_uint32(binnobj, "tcpi_so_rcv_sb_hiwat"),
+		    binn_object_uint32(binnobj, "tcpi_so_rcv_sb_lowat"),
+		    binn_object_uint32(binnobj, "tcpi_so_rcv_sb_wat"));
 	if (metrics_has(binnobj, "tcpi_so_snd_sb_cc"))
-		len += snprintf(output + (len < buflen ? len : buflen), (size_t)(len < buflen ? buflen - len : 0), ", %u, %u, %u, %u",
-				binn_object_uint32(binnobj, "tcpi_so_snd_sb_cc"),
-				binn_object_uint32(binnobj, "tcpi_so_snd_sb_hiwat"),
-				binn_object_uint32(binnobj, "tcpi_so_snd_sb_lowat"),
-				binn_object_uint32(binnobj, "tcpi_so_snd_sb_wat"));
+		metrics_append(output, &len, ", %u, %u, %u, %u",
+		    binn_object_uint32(binnobj, "tcpi_so_snd_sb_cc"),
+		    binn_object_uint32(binnobj, "tcpi_so_snd_sb_hiwat"),
+		    binn_object_uint32(binnobj, "tcpi_so_snd_sb_lowat"),
+		    binn_object_uint32(binnobj, "tcpi_so_snd_sb_wat"));
 }
 
 /* Print out the header to the file so that the column header matches the
  * data in the metrics object. The post-3.15 columns vary by what the
- * producing kernel returned, so we test the SAME key presence the reader uses
- * (metrics_read_binn_object) -- header and data row stay in lockstep with no
- * kernel-version compare.  NOTE: This doesn't put the values/headers in the
- * most useful order but the resulting file is probably going to get processed
- * by something */
+ * producing kernel returned, so we test the same key presence the reader
+ * uses (metrics_read_binn_object). The header and data row stay in
+ * lockstep with no kernel-version compare. This doesn't put the
+ * values/headers in the most useful order, but the resulting file is
+ * probably going to get processed by something. */
 void
-metrics_print_header(FILE *fptr, char *extra_text, void *binnobj) {
-	/*
-	 * kernel_release is a string field.  For a remote (peer-supplied)
+metrics_print_header(FILE *fptr, char *extra_text, void *binnobj)
+{
+	/* kernel_release is a string field. For a remote (peer-supplied)
 	 * record the blob is validated against its real length before we get
 	 * here, but the stored string is not guaranteed NUL-terminated within
 	 * its declared length, so bind the print to the binn-reported size
-	 * with %.*s instead of %s-ing the in-blob pointer (which could over-read
-	 * past the buffer looking for a terminator).
-	 */
+	 * with %.*s instead of %s-ing the in-blob pointer, which could
+	 * over-read past the buffer looking for a terminator. */
 	char *krel = NULL;
 	int krlen = 0;
 
@@ -771,7 +735,7 @@ metrics_print_header(FILE *fptr, char *extra_text, void *binnobj) {
 	fprintf(fptr, "snd_cwnd, advmss, reordering, rcv_rtt, rcv_space, total_retrans");
 
 	/* Column names for the post-3.15 fields this record carries, keyed on
-	 * presence so the header always matches the data row.  Order MUST match
+	 * presence so the header always matches the data row. Order must match
 	 * metrics_read_binn_object(). */
 	if (metrics_has(binnobj, "tcpi_max_pacing_rate"))
 		fprintf(fptr, ", max_pacing_rate, pacing_rate");
@@ -780,7 +744,7 @@ metrics_print_header(FILE *fptr, char *extra_text, void *binnobj) {
 	if (metrics_has(binnobj, "tcpi_segs_in"))
 		fprintf(fptr, ", segs_in, segs_out");
 	if (metrics_has(binnobj, "tcpi_notsent_bytes"))
-		fprintf(fptr, ", notsent_bytes, min_rtt, data_segs_in, data_seg_out");
+		fprintf(fptr, ", notsent_bytes, min_rtt, data_segs_in, data_segs_out");
 	if (metrics_has(binnobj, "tcpi_delivery_rate_app_limited"))
 		fprintf(fptr, ", delivery_rate_app_limited, delivery_rate");
 	if (metrics_has(binnobj, "tcpi_busy_time"))
@@ -806,8 +770,8 @@ metrics_print_header(FILE *fptr, char *extra_text, void *binnobj) {
 			"delivered_ce_bytes, received_e1_bytes, received_e0_bytes, "
 			"received_ce_bytes, accecn_fail_mode, accecn_opt_seen");
 
-	/* FreeBSD / OpenBSD tcp_info extension columns (order MUST match
-	 * metrics_read_binn_object). */
+	/* FreeBSD and OpenBSD tcp_info extension columns. Order must match
+	 * metrics_read_binn_object(). */
 	if (metrics_has(binnobj, "tcpi_total_tlp"))
 		fprintf(fptr, ", total_tlp");
 	if (metrics_has(binnobj, "tcpi_total_tlp_bytes"))

@@ -1075,4 +1075,19 @@ struct winsize {
 #define KERNEL_VERSION(a,b,c) (((a) <<16) + ((b) << 8) +(c))
 #endif
 
+/* HPN: true when getsockopt wrote a struct tcp_info field in full.
+ * getsockopt copies the shorter of our struct and the kernel's, and stores
+ * the length it wrote in len. This runtime check, not the build-time
+ * LINUX_VERSION_CODE gates at the use sites, is what keeps the reader
+ * right in a packaged binary, which is built against one kernel's headers
+ * and usually runs on an older kernel. The #if only proves the field is in
+ * the header we built against. An unwritten field in a zeroed struct reads
+ * as 0, and without this check that 0 would pass for a real value.
+ * offsetof and sizeof do not work on bitfields, so a group that holds a
+ * bitfield is gated on a plain field of the same kernel version. Used by
+ * metrics.c and tcpi-portable.c. */
+#define TCPI_FIELD_IN(len, field)					\
+	((len) >= (socklen_t)(offsetof(struct tcp_info, field) +	\
+	    sizeof(((const struct tcp_info *)0)->field)))
+
 #endif /* _DEFINES_H */

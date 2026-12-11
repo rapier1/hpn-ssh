@@ -21,18 +21,21 @@
 
 #include "binn.h"
 
-/* linux, freebsd, and netbsd have tcp_info structs.
- * I don't know about other systems so we disable this
- * functionality for them */
-#if defined __linux__ || defined __FreeBSD__ || defined __NetBSD__
-#define TCP_INFO 1
+/* Linux, FreeBSD, NetBSD and OpenBSD have tcp_info structs, OpenBSD only
+ * in releases where configure finds one. Other systems get a null struct
+ * and no polling. */
+#if defined __linux__ || defined __FreeBSD__ || defined __NetBSD__ || \
+    (defined __OpenBSD__ && defined HAVE_STRUCT_TCP_INFO_TCPI_SND_CWND)
+/* HPN: the feature test. TCP_INFO stays the socket option number, from
+ * the system header below. */
+#define HPN_HAVE_TCP_INFO 1
 #if defined __linux__
 #include <linux/tcp.h>
 #else
 #include <netinet/tcp.h>
 #endif
 #else
-/* make a null struct for tcp_info on systems that don't support it*/
+/* make a null struct for tcp_info on systems that don't support it */
 typedef struct tcp_info {
 	void     *dummy;
 } tcp_info;
@@ -41,9 +44,9 @@ typedef struct tcp_info {
 /* size of the output buffer metrics_read_binn_object fills */
 #define METRICS_STRING_LEN	2048
 
-void metrics_write_binn_object(struct tcp_info *, socklen_t, struct binn_struct *);
+void metrics_write_binn_object(struct tcp_info *, socklen_t,
+    struct binn_struct *);
 void metrics_read_binn_object(void *, char *);
 void metrics_print_header(FILE *, char *, void *);
 
-
-#endif /* define metrics_h */
+#endif /* METRICS_H */

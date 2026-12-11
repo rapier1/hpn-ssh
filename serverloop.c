@@ -717,10 +717,10 @@ static int
 server_input_metrics_request(struct ssh *ssh, struct sshbuf **respp)
 {
 	int success = 0;
-	/* TCP_INFO is defined in metrics.h
+	/* HPN_HAVE_TCP_INFO is defined in metrics.h
 	 * if it's not defined then we don't support tcp_info
 	 * so just return a failure code */
-#if !defined TCP_INFO
+#if !defined HPN_HAVE_TCP_INFO
 	return success;
 #else
 	struct tcp_info tcp_info;
@@ -770,7 +770,7 @@ out:
 	sshbuf_free(resp);
 	binn_free(metricsobj);
 	return success;
-#endif /* TCP_INFO */
+#endif /* HPN_HAVE_TCP_INFO */
 }
 
 static int
