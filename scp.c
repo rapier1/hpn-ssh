@@ -1932,6 +1932,7 @@ sink(int argc, char **argv, const char *src)
 	unsigned long long ull;
 	int setimes, targisdir, wrerr;
 	char ch, *cp, *np, *np_tmp, *targ, *why, *vect[1], buf[16384], visbuf[16384];
+	char *np_res = NULL;
 	char **patterns = NULL;
 	size_t n, npatterns = 0;
 	struct timeval tv[2];
@@ -2316,7 +2317,13 @@ sink(int argc, char **argv, const char *src)
 				/* We should have a random component to avoid clobbering a
 				 * local file */
 				rand_str(rand_string, 8);
-				strcat(np, rand_string);
+				/* np is the caller's target string when the
+				 * destination is not a directory, so build the
+				 * resume name in storage we own instead of
+				 * appending to it */
+				free(np_res);
+				xasprintf(&np_res, "%s%s", np_tmp, rand_string);
+				np = np_res;
 #ifdef DEBUG
 				fprintf(stderr, "%s: Will concat %s to %s after xfer\n",
 					hostname, np, np_tmp);
@@ -2582,6 +2589,7 @@ stopcat:		if (orig)
 		}
         }
 done:
+	free(np_res);
 	for (n = 0; n < npatterns; n++)
 		free(patterns[n]);
 	free(patterns);
