@@ -18,7 +18,7 @@ Port 2222
 #HostKey /etc/hpnssh/ssh_host_rsa_key
 #HostKey /etc/hpnssh/ssh_host_ecdsa_key
 #HostKey /etc/hpnssh/ssh_host_ed25519_key
-#HostKey /etc/ssh/ssh_host_mldsa44_ed25519_key
+#HostKey /etc/hpnssh/ssh_host_mldsa44_ed25519_key
 
 # Ciphers and keying
 #RekeyLimit default none
@@ -125,11 +125,22 @@ Subsystem	sftp	/usr/libexec/hpnsftp-server
 # allow the use of the none MAC
 #NoneMacEnabled no
 
+# use the single-threaded AES-CTR cipher instead of MT-AES-CTR
+#DisableMTAES no
+
 # Master toggle for the SFTP bundle path
 #HPNUseBundle yes
 
-# Per-user hard cap on concurrent SFTP-subsystem channels.
-# Also see MaxSessions and MaxStartups.
+# Extract uploaded bundles with a pool of writer threads
+#HPNWriterPool yes
+
+# Per-channel cap on the dynamic receive buffer: default (128 MB),
+# high (256 MB) or max (512 MB)
+#HPNMemoryLimit default
+
+# Advisory per-user cap on parallel-streams workers, advertised to HPN
+# clients. 0 means no cap. For hard limits see MaxStartups and
+# PerSourceMaxStartups.
 #HPNMaxConcurrentWorkers 0
 
 # Let the server terminate a parallel-streams worker's connection if it

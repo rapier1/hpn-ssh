@@ -4315,6 +4315,7 @@ dump_config(ServerOptions *o)
 	dump_cfg_fmtint(sNoneEnabled, o->none_enabled);
 	dump_cfg_fmtint(sNoneMacEnabled, o->nonemac_enabled);
 	dump_cfg_fmtint(sUseMPTCP, o->use_mptcp);
+	dump_cfg_fmtint(sDisableMTAES, o->disable_multithreaded);
 	dump_cfg_fmtint(sRefuseConnection, o->refuse_connection);
 
 	/* string arguments */

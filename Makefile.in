@@ -208,6 +208,7 @@ PATHSUBS	= \
 	-e 's|/etc/hpnssh/ssh_host_ecdsa_key|$(sysconfdir)/ssh_host_ecdsa_key|g' \
 	-e 's|/etc/hpnssh/ssh_host_rsa_key|$(sysconfdir)/ssh_host_rsa_key|g' \
 	-e 's|/etc/hpnssh/ssh_host_ed25519_key|$(sysconfdir)/ssh_host_ed25519_key|g' \
+	-e 's|/etc/hpnssh/ssh_host_mldsa44_ed25519_key|$(sysconfdir)/ssh_host_mldsa44_ed25519_key|g' \
 	-e 's|/var/run/hpnsshd.pid|$(piddir)/hpnsshd.pid|g' \
 	-e 's|/etc/moduli|$(sysconfdir)/moduli|g' \
 	-e 's|/etc/hpnssh/moduli|$(sysconfdir)/moduli|g' \
