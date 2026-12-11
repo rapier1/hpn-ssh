@@ -176,7 +176,7 @@ usage(void)
 "              [-J destination] [-L address] [-l login_name] [-m mac_spec]\n"
 "              [-O ctl_cmd] [-o option] [-P tag] [-p port] [-R address]\n"
 "              [-S ctl_path] [-W host:port] [-w local_tun[:remote_tun]]\n"
-"              [-z zstd level] destination [command [argument ...]]\n"
+"              [-z zstd_level] destination [command [argument ...]]\n"
 "       hpnssh [-Q query_option]\n"
 	);
 	exit(255);
@@ -1289,8 +1289,8 @@ main(int ac, char **av)
 	if (fill_default_options(&options) != 0)
 		cleanup_exit(255);
 
-	/* HPN: -z proposes zstd@hpnssh.org ALONE; -C builds a zlib-first
-	 * list.  Requesting both is contradictory - refuse rather than
+	/* HPN: -z proposes zstd@hpnssh.org alone. -C builds a zlib-first
+	 * list. Requesting both is contradictory, so refuse rather than
 	 * pick one. */
 	if (options.zstd_level > 0 && options.compression > 0)
 		fatal("zstd (-z or ZstdLevel) and zlib compression (-C or "
@@ -1751,8 +1751,8 @@ tryagain:
 	    options.port, options.connection_attempts,
 	    &timeout_ms, options.tcp_keep_alive) != 0) {
 		/* could not connect. If the port requested is the same as
-		 * hpnssh default port then fallback. Otherwise, exit.
-		 * Only fall back to a DIFFERENT port; this also stops an
+		 * the hpnssh default port then fall back. Otherwise, exit.
+		 * Only fall back to a different port. This also stops an
 		 * endless loop when fallback_port == the default port. */
 		if ((options.port == default_ssh_port()) && options.fallback &&
 		    options.port != options.fallback_port) {
@@ -2312,6 +2312,7 @@ ssh_session2_open(struct ssh *ssh)
 	    window, packetmax, CHAN_EXTENDED_WRITE,
 	    "client-session", CHANNEL_NONBLOCK_STDIO);
 
+	/* HPN: the dynamic window, unless HPNDisabled is set */
 	if (options.tcp_rcv_buf_poll > 0 && !options.hpn_disabled) {
 		c->dynamic_window = 1;
 		ssh_packet_enable_hpn_bulk(ssh);

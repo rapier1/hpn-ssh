@@ -249,7 +249,7 @@ static void channel_handler_init(struct ssh_channels *sc);
 static int hpn_memlimit = HPN_MEMLIMIT_DEFAULT;
 
 /* HPN: the window cap for each HPNMemoryLimit level, indexed by the
- * HPN_MEMLIMIT_* values in channels.h. The max level equals SSHBUF_SIZE_MAX
+ * HPN_MEMLIMIT_* values in defines.h. The max level equals SSHBUF_SIZE_MAX
  * (sshbuf.h), because channel_tcpwinsz clamps the window to it and a
  * larger level would be capped silently. Change one, change the other. */
 static const uint32_t hpn_memlimit_caps[] = {

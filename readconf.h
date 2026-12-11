@@ -128,16 +128,17 @@ typedef struct {
 	int     hpn_memory_limit; /* HPN memory limit: default, high, max */
 	int     none_switch;    /* Use none cipher */
 	int     none_enabled;   /* Allow none to be used */
-	int     nonemac_enabled;   /* Allow none to be used */
+	int     nonemac_enabled;   /* Allow the none MAC to be used */
 	int     hpn_use_bundle;    /* Use hpn-bundle SFTP extension for small-file
 				    * aggregation in hpnsftp and hpnscp
 				    * (default: yes). hpnssh ignores it. */
 	int     hpn_writer_pool;   /* Use the bundle writer pool (default: yes).
 				    * Off -> request serial extract (NO_POOL flag
-				    * on upload; client download pool skipped). */
-	int     hpn_tail_redistribute; /* Arm phase-C tail redistribution -
+				    * on upload, client download pool skipped). */
+	int     hpn_tail_redistribute; /* Arm tail redistribution, the
 				    * cooperative yield of a confirmed-lagging
-				    * endgame holder (default: yes). Client-only. */
+				    * endgame holder, in hpnsftp and hpnscp -j
+				    * (default: yes). hpnssh ignores it. */
 	int     hpn_max_retries;   /* Retry budget per work unit in the -j
 				    * orchestrator of hpnsftp and hpnscp.
 				    * Default 3, clamped to [1, 20]. hpnssh
@@ -156,16 +157,18 @@ typedef struct {
 					  * [1, 64]. */
 	int     hpn_lustre_stripe_count; /* HPNLustreStripeCount (EXPERIMENTAL):
 					  * Lustre layout for destination dirs on
-					  * parallel (-j N) uploads.  -1 = auto
+					  * parallel (-j N) transfers. -1 = auto
 					  * (tiered: small files on one OST, large
-					  * files striped across N); 0 = feature
-					  * disabled; >0 = explicit plain N-wide
-					  * stripe.  Only consulted by hpnsftp;
-					  * hpnssh ignores. */
+					  * files striped across N). 0 = feature
+					  * disabled. >0 = explicit plain N-wide
+					  * stripe, and HPN_LUSTRE_STRIPE_ALL
+					  * stripes across every OST. Only
+					  * consulted by hpnsftp and hpnscp.
+					  * hpnssh ignores it. */
 	int     hpn_failure_log;   /* HPNFailureLog: record each failed
 				    * transfer in a failure log (default: no).
-				    * Only consulted by hpnsftp and hpnscp;
-				    * hpnssh ignores. */
+				    * Only consulted by hpnsftp and hpnscp.
+				    * hpnssh ignores it. */
 	int     disable_multithreaded; /* Disable multithreaded aes-ctr */
         int     metrics; /* enable metrics */
         int     metrics_interval; /* time in seconds between polls */
@@ -174,10 +177,10 @@ typedef struct {
 	int     fallback_port; /* port to fallback to (def: 22) */
 	int     zstd_level; /* -z / ZstdLevel: request zstd@hpnssh.org
 			     * transport compression at this level for both
-			     * directions; -1 = not requested */
+			     * directions. -1 = not requested. */
         int     use_mptcp; /* use MultiPath TCP */
         int     use_happyeyes; /* use RFC 8305 - Happy Eyeballs */
-	int     happy_delay; /* user defined dleay for RFC 8305 */
+	int     happy_delay; /* user defined delay for RFC 8305 */
 
 	int	no_host_authentication_for_localhost;
 	int	identities_only;

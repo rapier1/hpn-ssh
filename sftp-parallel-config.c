@@ -209,8 +209,8 @@ sftp_parallel_apply_ssh_config(struct sftp_parallel_config *pcfg,
 	pcfg->use_bundle  = 1;
 	pcfg->writer_pool = 1;
 	pcfg->tail_redistribute = 1;
-	pcfg->max_retries = 3;
-	pcfg->stall_abort_timeout = 60;
+	pcfg->max_retries = HPN_MAX_RETRIES_DEFAULT;
+	pcfg->stall_abort_timeout = HPN_STALL_ABORT_TIMEOUT_DEFAULT;
 	pcfg->bundle_size = HPN_BUNDLE_SIZE_DEFAULT;
 	pcfg->max_auth_concurrent = 0;  /* 0 = auto */
 	pcfg->lustre_stripe_count = -1;  /* -1 = auto */

@@ -426,8 +426,8 @@ sftp_parallel_start(const struct sftp_parallel_config *cfg)
 	 * In its own code block to limit namespace/declaration scope. */
 	{
 		int n = cfg->num_streams;
-		int max_in_flight = cfg->max_auth_concurrent > 0
-		    ? cfg->max_auth_concurrent : 8;
+		int max_in_flight = cfg->max_auth_concurrent > 0 ?
+		    cfg->max_auth_concurrent : HPN_MAX_AUTH_CONCURRENT_DEFAULT;
 		int               auth_in_flight = 0;
 		int               started = 0;
 		pthread_mutex_t   auth_mu;

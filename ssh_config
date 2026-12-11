@@ -49,10 +49,11 @@
 #   HappyEyes no		 # Enable RFC 8305 for dual stack hosts
 #   HPNDisabled no               # disable the HPN performance fast paths
 #   HPNUseBundle yes             # small-file SFTP bundling on put/get -r
-#   HPNBundleSize 8M             # bundle target size [1M, 64M]
+#   HPNBundleSize 32M            # bundle target size [1M, 256M]
 #   HPNMaxRetries 3              # parallel-worker retry budget per session
 #   HPNMaxAuthConcurrent 8       # max parallel-worker auths in flight [1, 64]
-#   HPNLustreStripeCount auto    # Lustre stripe count on remote destination
+#   HPNLustreStripeCount auto    # Lustre stripe count on the destination
 #                                #   auto = match -j N (default)
+#                                #   all  = every OST
 #                                #   off  = disable (server picks)
-#                                #   1..65535 = explicit override
+#                                #   1..128 = explicit override

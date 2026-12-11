@@ -945,13 +945,8 @@ parallel_verify_phase_submit(struct sftp_parallel *fleet)
 	return nunits;
 }
 
-/*
- * Resolve the effective per-unit retry budget. See the comment at the
- * HPN_MAX_RETRIES_* defines near the top of this file for the full
- * policy. Definition lives here because struct sftp_parallel is
- * opaque earlier in the file; the forward decl appears alongside the
- * defines.
- */
+/* Resolve the effective per-unit retry budget. The HPN_MAX_RETRIES_*
+ * defines in defines.h carry the policy. */
 int
 parallel_unit_max_retries(struct sftp_parallel *fleet)
 {

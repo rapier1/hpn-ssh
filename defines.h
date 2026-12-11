@@ -1019,6 +1019,44 @@ struct winsize {
 #define HPN_BUNDLE_SIZE_MAX		(256 * 1024 * 1024)	/* 256 MiB */
 #define HPN_BUNDLE_SIZE_DEFAULT		(32 * 1024 * 1024)	/* 32 MiB */
 
+/* HPN: HPNMemoryLimit levels. Each indexes hpn_memlimit_caps[] in
+ * channels.c, the cap on the channel window. The HPNMemoryLimit tables
+ * in readconf.c and servconf.c use them. */
+#define HPN_MEMLIMIT_DEFAULT	0	/* 128 MB */
+#define HPN_MEMLIMIT_HIGH	1	/* 256 MB */
+#define HPN_MEMLIMIT_MAX	2	/* 512 MB */
+#define HPN_MEMLIMIT_NLEVELS	3	/* entries in hpn_memlimit_caps[] */
+
+/* HPN: HPNLustreStripeCount limits. An explicit count is capped at 128
+ * OSTs, per NERSC's guidance that wider stripes can reduce I/O performance
+ * and hurt other users (https://docs.nersc.gov/performance/io/lustre/).
+ * The "all" keyword sets Lustre's own count for striping across every
+ * OST, which the cap does not apply to. */
+#define HPN_LUSTRE_STRIPE_MAX		128
+#define HPN_LUSTRE_STRIPE_ALL		0xFFFF
+
+/* HPN: retry budget per work unit, from HPNMaxRetries. The default of 3
+ * covers an ordinary network hiccup without spending much time on a
+ * failure that will never clear, like a permission denial or a full disk.
+ * A budget of 1 makes every failure final, which is how to tell a
+ * transient fault from a permanent one. The ceiling of 20 is for a
+ * demonstrably flaky path. Past that, the retry storm is itself the load
+ * problem. */
+#define HPN_MAX_RETRIES_DEFAULT		3
+#define HPN_MAX_RETRIES_MIN		1
+#define HPN_MAX_RETRIES_MAX		20
+
+/* HPN: -j worker SSH children in the auth phase at once, from
+ * HPNMaxAuthConcurrent. The default of 8 stays under sshd's default
+ * MaxStartups (10:30:100). */
+#define HPN_MAX_AUTH_CONCURRENT_DEFAULT	8
+#define HPN_MAX_AUTH_CONCURRENT_MIN	1
+#define HPN_MAX_AUTH_CONCURRENT_MAX	64
+
+/* HPN: seconds of fleet-wide zero progress before a -j transfer aborts,
+ * from HPNStallAbortTimeout. 0 disables the abort. */
+#define HPN_STALL_ABORT_TIMEOUT_DEFAULT	60
+
 /* HPN: the marker sftp-server appends to the SSH_FXP_STATUS message of a
  * PERMISSION_DENIED issued by its -P/-p request denylist or allowlist
  * (request_permitted()), as opposed to a filesystem error such as a

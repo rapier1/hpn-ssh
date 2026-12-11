@@ -159,11 +159,10 @@ typedef enum {
 	oTunnel, oTunnelDevice,
 	oLocalCommand, oPermitLocalCommand, oRemoteCommand,
 	oTcpRcvBufPoll, oHPNDisabled, oHPNMemoryLimit,
-	oNoneEnabled, oNoneMacEnabled, oNoneSwitch, oHPNUseBundle, oHPNWriterPool,
-	oHPNTailRedistribute,
+	oNoneEnabled, oNoneMacEnabled, oNoneSwitch,
+	oHPNUseBundle, oHPNWriterPool, oHPNTailRedistribute,
 	oHPNMaxRetries, oHPNStallAbortTimeout, oHPNBundleSize,
-	oHPNMaxAuthConcurrent,
-	oHPNLustreStripeCount, oHPNFailureLog,
+	oHPNMaxAuthConcurrent, oHPNLustreStripeCount, oHPNFailureLog,
 	oDisableMTAES, oUseMPTCP, oHappyEyes, oHappyDelay,
 	oMetrics, oMetricsPath, oMetricsInterval, oFallback, oFallbackPort,
 	oZstdLevel,
@@ -1136,9 +1135,9 @@ static const struct multistate multistate_warnweakcrypto[] = {
 };
 
 static const struct multistate multistate_hpnmemorylimit[] = {
-	{ "default",			0 },	/* 128 MB */
-	{ "high",			1 },	/* 256 MB */
-	{ "max",			2 },	/* 512 MB */
+	{ "default",			HPN_MEMLIMIT_DEFAULT },	/* 128 MB */
+	{ "high",			HPN_MEMLIMIT_HIGH },	/* 256 MB */
+	{ "max",			HPN_MEMLIMIT_MAX },	/* 512 MB */
 	{ NULL, -1 }
 };
 
@@ -1448,29 +1447,30 @@ parse_time:
 			    linenum);
 			goto out;
 		}
-		/*
-		 * Accept: "auto" (or -1) = use -j N; "0" / "off" / "no" =
-		 * feature disabled; a positive integer = explicit override.
-		 * Negative values other than -1 are rejected.
-		 */
+		/* Accept: "auto" (or -1) = use -j N. "all" = every OST.
+		 * "0" / "off" / "no" = feature disabled. A positive integer
+		 * up to HPN_LUSTRE_STRIPE_MAX = explicit override. Negative
+		 * values other than -1 are rejected. */
 		if (strcasecmp(arg, "auto") == 0 ||
 		    strcmp(arg, "-1") == 0) {
 			value = -1;
+		} else if (strcasecmp(arg, "all") == 0) {
+			value = HPN_LUSTRE_STRIPE_ALL;
 		} else if (strcasecmp(arg, "off") == 0 ||
 		    strcasecmp(arg, "no") == 0 ||
 		    strcmp(arg, "0") == 0) {
 			value = 0;
 		} else {
-			char *ep;
-			long lv = strtol(arg, &ep, 10);
-			if (*ep != '\0' || lv < 1 || lv > 65535) {
+			value = (int)strtonum(arg, 1, HPN_LUSTRE_STRIPE_MAX,
+			    &errstr);
+			if (errstr != NULL) {
 				error("%.200s line %d: HPNLustreStripeCount "
-				    "must be \"auto\", \"off\", or an integer "
-				    "in [0, 65535]: got \"%s\"",
-				    filename, linenum, arg);
+				    "must be \"auto\", \"all\", \"off\", or an "
+				    "integer in [0, %d]: got \"%s\"",
+				    filename, linenum, HPN_LUSTRE_STRIPE_MAX,
+				    arg);
 				goto out;
 			}
-			value = (int)lv;
 		}
 		if (*activep && options->hpn_lustre_stripe_count == -2)
 			options->hpn_lustre_stripe_count = value;
@@ -1513,8 +1513,8 @@ parse_time:
 		goto parse_int;
 
 	case oZstdLevel:
-		/* HPN: requesting a level REQUESTS zstd - the client then
-		 * proposes zstd@hpnssh.org alone and a peer without it
+		/* HPN: setting a level requests zstd. The client then
+		 * proposes zstd@hpnssh.org alone, and a peer without it
 		 * fails the KEX rather than silently degrading. */
 		intptr = &options->zstd_level;
 		arg = argv_next(&ac, &av);
@@ -3028,12 +3028,10 @@ initialize_options(Options * options)
 	options->hpn_stall_abort_timeout = -1;
 	options->hpn_bundle_size = -1;
 	options->hpn_max_auth_concurrent = -1;
-	/*
-	 * Sentinel for "not yet parsed."  Final default after read is -1
-	 * which means "auto: use -j N."  We use -2 here so the parse case
+	/* Sentinel for "not yet parsed." Final default after read is -1
+	 * which means "auto: use -j N." We use -2 here so the parse case
 	 * can distinguish first-wins / already-set without conflicting with
-	 * the valid -1 value.
-	 */
+	 * the valid -1 value. */
 	options->hpn_lustre_stripe_count = -2;
 	options->use_mptcp = -1;
 	options->use_happyeyes = -1;
@@ -3223,7 +3221,7 @@ fill_default_options(Options * options)
 	if (options->hpn_disabled == -1)
 		options->hpn_disabled = 0;
 	if (options->hpn_memory_limit == -1)
-		options->hpn_memory_limit = 0;
+		options->hpn_memory_limit = HPN_MEMLIMIT_DEFAULT;
 	if (options->tcp_rcv_buf_poll == -1)
 		options->tcp_rcv_buf_poll = 1;
 	if (options->none_switch == -1)
@@ -3245,20 +3243,22 @@ fill_default_options(Options * options)
 	if (options->hpn_failure_log == -1)
 		options->hpn_failure_log = 0;	/* default: no */
 	if (options->hpn_max_retries == -1) {
-		options->hpn_max_retries = 3;	/* default: 3 attempts */
-	} else if (options->hpn_max_retries < 1) {
-		fprintf(stderr, "HPNMaxRetries %d is below the minimum (1); "
-		    "clamping to 1.\n", options->hpn_max_retries);
-		options->hpn_max_retries = 1;
-	} else if (options->hpn_max_retries > 20) {
-		fprintf(stderr, "HPNMaxRetries %d is above the maximum (20); "
-		    "clamping to 20.\n", options->hpn_max_retries);
-		options->hpn_max_retries = 20;
+		options->hpn_max_retries = HPN_MAX_RETRIES_DEFAULT;
+	} else if (options->hpn_max_retries < HPN_MAX_RETRIES_MIN) {
+		fprintf(stderr, "HPNMaxRetries %d is below the minimum; "
+		    "clamping to %d.\n", options->hpn_max_retries,
+		    HPN_MAX_RETRIES_MIN);
+		options->hpn_max_retries = HPN_MAX_RETRIES_MIN;
+	} else if (options->hpn_max_retries > HPN_MAX_RETRIES_MAX) {
+		fprintf(stderr, "HPNMaxRetries %d is above the maximum; "
+		    "clamping to %d.\n", options->hpn_max_retries,
+		    HPN_MAX_RETRIES_MAX);
+		options->hpn_max_retries = HPN_MAX_RETRIES_MAX;
 	}
+	/* 0 disables the abort. parse_int rejects negative values. */
 	if (options->hpn_stall_abort_timeout == -1)
-		options->hpn_stall_abort_timeout = 60;	/* default 60 s; 0 disables.
-							 * parse_int already floors
-							 * explicit values at 0. */
+		options->hpn_stall_abort_timeout =
+		    HPN_STALL_ABORT_TIMEOUT_DEFAULT;
 	if (options->hpn_bundle_size == -1)
 		options->hpn_bundle_size = HPN_BUNDLE_SIZE_DEFAULT;
 	else if (options->hpn_bundle_size < HPN_BUNDLE_SIZE_MIN) {
@@ -3275,17 +3275,22 @@ fill_default_options(Options * options)
 		options->hpn_bundle_size = HPN_BUNDLE_SIZE_MAX;
 	}
 	if (options->hpn_max_auth_concurrent == -1) {
-		options->hpn_max_auth_concurrent = 8;		/* default 8 */
-	} else if (options->hpn_max_auth_concurrent < 1) {
+		options->hpn_max_auth_concurrent =
+		    HPN_MAX_AUTH_CONCURRENT_DEFAULT;
+	} else if (options->hpn_max_auth_concurrent <
+	    HPN_MAX_AUTH_CONCURRENT_MIN) {
 		fprintf(stderr, "HPNMaxAuthConcurrent %d is below the "
-		    "minimum (1); clamping to 1.\n",
-		    options->hpn_max_auth_concurrent);
-		options->hpn_max_auth_concurrent = 1;
-	} else if (options->hpn_max_auth_concurrent > 64) {
+		    "minimum; clamping to %d.\n",
+		    options->hpn_max_auth_concurrent,
+		    HPN_MAX_AUTH_CONCURRENT_MIN);
+		options->hpn_max_auth_concurrent = HPN_MAX_AUTH_CONCURRENT_MIN;
+	} else if (options->hpn_max_auth_concurrent >
+	    HPN_MAX_AUTH_CONCURRENT_MAX) {
 		fprintf(stderr, "HPNMaxAuthConcurrent %d is above the "
-		    "maximum (64); clamping to 64.\n",
-		    options->hpn_max_auth_concurrent);
-		options->hpn_max_auth_concurrent = 64;
+		    "maximum; clamping to %d.\n",
+		    options->hpn_max_auth_concurrent,
+		    HPN_MAX_AUTH_CONCURRENT_MAX);
+		options->hpn_max_auth_concurrent = HPN_MAX_AUTH_CONCURRENT_MAX;
 	}
 	/* Fold the -2 "not parsed" sentinel down to -1 ("auto"). */
 	if (options->hpn_lustre_stripe_count == -2)
@@ -3299,7 +3304,7 @@ fill_default_options(Options * options)
 		options->use_mptcp = 0;
 	if (options->use_happyeyes == -1)
 		options->use_happyeyes = 0;
-	/* if the user tries to set the delay to 0 then in just loops forever
+	/* if the user tries to set the delay to 0 then it just loops forever
 	 * so instead of using the standard -1 test we use < 1 to make sure the
 	 * user isn't being too clever for their own good
 	 */
@@ -4153,23 +4158,19 @@ dump_client_config(Options *o, const char *host)
 	dump_cfg_fmtint(oTcpRcvBufPoll, o->tcp_rcv_buf_poll);
 	dump_cfg_fmtint(oHPNDisabled, o->hpn_disabled);
 	dump_cfg_fmtint(oHPNMemoryLimit, o->hpn_memory_limit);
-	/* NoneSwitch is command-line only; omit from -G dump to allow reparse */
+	/* HPN: NoneSwitch is command-line only. Omit it from the -G dump to
+	 * allow reparse. */
 	dump_cfg_fmtint(oNoneEnabled, o->none_enabled);
 	dump_cfg_fmtint(oNoneMacEnabled, o->nonemac_enabled);
 	dump_cfg_fmtint(oHPNUseBundle, o->hpn_use_bundle);
 	dump_cfg_fmtint(oHPNWriterPool, o->hpn_writer_pool);
 	dump_cfg_fmtint(oHPNTailRedistribute, o->hpn_tail_redistribute);
 	dump_cfg_fmtint(oHPNFailureLog, o->hpn_failure_log);
-	dump_cfg_int(oHPNMaxRetries, o->hpn_max_retries);
-	dump_cfg_int(oHPNStallAbortTimeout, o->hpn_stall_abort_timeout);
-	dump_cfg_int(oHPNMaxAuthConcurrent, o->hpn_max_auth_concurrent);
-	/* oHPNBundleSize - int64 byte count; printed plain (operator can
-	 * compare against the K/M/G suffix they configured). */
-	printf("hpnbundlesize %lld\n", (long long)o->hpn_bundle_size);
 	dump_cfg_fmtint(oFallback, o->fallback);
 	dump_cfg_fmtint(oMetrics, o->metrics);
 	dump_cfg_fmtint(oUseMPTCP, o->use_mptcp);
 	dump_cfg_fmtint(oHappyEyes, o->use_happyeyes);
+	dump_cfg_fmtint(oDisableMTAES, o->disable_multithreaded);
 	dump_cfg_fmtint(oWarnWeakCrypto, o->warn_weak_crypto);
 	
 	/* Integer options */
@@ -4185,6 +4186,24 @@ dump_client_config(Options *o, const char *host)
 	dump_cfg_int(oMetricsInterval, o->metrics_interval);
 	dump_cfg_int(oFallbackPort, o->fallback_port);
 	dump_cfg_int(oHappyDelay, o->happy_delay);
+	dump_cfg_int(oHPNMaxRetries, o->hpn_max_retries);
+	dump_cfg_int(oHPNStallAbortTimeout, o->hpn_stall_abort_timeout);
+	dump_cfg_int(oHPNMaxAuthConcurrent, o->hpn_max_auth_concurrent);
+	/* HPN: HPNBundleSize is an int64_t, which dump_cfg_int cannot take.
+	 * The plain byte count reparses through scan_scaled. */
+	printf("hpnbundlesize %lld\n", (long long)o->hpn_bundle_size);
+	/* HPN: auto and all print as keywords. 0xFFFF would not reparse,
+	 * since it is over HPN_LUSTRE_STRIPE_MAX. */
+	if (o->hpn_lustre_stripe_count == -1)
+		printf("hpnlustrestripecount auto\n");
+	else if (o->hpn_lustre_stripe_count == HPN_LUSTRE_STRIPE_ALL)
+		printf("hpnlustrestripecount all\n");
+	else
+		dump_cfg_int(oHPNLustreStripeCount, o->hpn_lustre_stripe_count);
+	/* HPN: -1 means zstd was not requested, which ZstdLevel has no
+	 * value for */
+	if (o->zstd_level > 0)
+		dump_cfg_int(oZstdLevel, o->zstd_level);
 	
 	/* String options */
 	dump_cfg_string(oBindAddress, o->bind_address);

@@ -1487,11 +1487,17 @@ The argument is one of:
 .It Cm auto
 (default) use the same number of OSTs as the value supplied to
 .Fl j .
+.It Cm all
+stripe across every OST in the filesystem.
+This is not held to the 128 OST limit on
+.Ar N
+and is meant for small filesystems.
 .It Cm off Pq or Cm 0
 disable the feature entirely; the destination directory's existing
 stripe is left as-is.
 .It Ar N
-an explicit positive integer up to 65535 OSTs.
+an explicit positive integer up to 128 OSTs, following NERSC's guidance
+that wider stripes can reduce I/O performance and affect other users.
 Takes priority over
 .Fl j Ar N .
 Useful when an operator wants a wider stripe than the per-transfer
@@ -1511,8 +1517,11 @@ the destination directory's filesystem is reported as Lustre by the
 .Cm hpn-fs-info@hpnssh.org
 server-side query;
 .It
-the directory's current stripe count is strictly less than the
-desired count;
+for an explicit
+.Ar N ,
+the directory does not already have exactly
+.Ar N
+stripes;
 .It
 .Cm HPNLustreStripeCount
 is not

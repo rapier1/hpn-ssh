@@ -418,12 +418,5 @@ void	 chan_rcvd_ieof(struct ssh *, Channel *);
 void	 chan_write_failed(struct ssh *, Channel *);
 void	 chan_obuf_empty(struct ssh *, Channel *);
 
-/* HPN: HPNMemoryLimit levels. Each indexes hpn_memlimit_caps[] in
- * channels.c, the cap on the channel window. */
-#define HPN_MEMLIMIT_DEFAULT	0	/* 128 MB */
-#define HPN_MEMLIMIT_HIGH	1	/* 256 MB */
-#define HPN_MEMLIMIT_MAX	2	/* 512 MB */
-#define HPN_MEMLIMIT_NLEVELS	3	/* entries in hpn_memlimit_caps[] */
-
 void     channel_set_hpn_memlimit(int);
 #endif

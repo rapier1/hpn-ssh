@@ -1100,9 +1100,9 @@ static const struct multistate multistate_tcpfwd[] = {
 	{ NULL, -1 }
 };
 static const struct multistate multistate_hpnmemorylimit[] = {
-	{ "default",			0 },	/* 128 MB */
-	{ "high",			1 },	/* 256 MB */
-	{ "max",			2 },	/* 512 MB */
+	{ "default",			HPN_MEMLIMIT_DEFAULT },	/* 128 MB */
+	{ "high",			HPN_MEMLIMIT_HIGH },	/* 256 MB */
+	{ "max",			HPN_MEMLIMIT_MAX },	/* 512 MB */
 	{ NULL, -1 }
 };
 

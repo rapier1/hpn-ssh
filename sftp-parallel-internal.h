@@ -45,18 +45,6 @@ struct sftp_hpn_workqueue;
 struct sftp_parallel;
 struct sftp_hpn_dirattr_list;	/* deferred dir attrs */
 
-/*
- * Retry budget per work unit, from ssh_config HPNMaxRetries. The default of
- * 3 covers an ordinary network hiccup without spending much time on a
- * failure that will never clear, like a permission denial or a full disk. A
- * budget of 1 makes every failure final, which is how to tell a transient
- * fault from a permanent one. The ceiling of 20 is for a demonstrably flaky
- * path; past that the retry storm is itself the load problem.
- */
-#define HPN_MAX_RETRIES_DEFAULT 3
-#define HPN_MAX_RETRIES_MIN     1
-#define HPN_MAX_RETRIES_MAX     20
-
 /* DO NOT CHANGE. The reporter's loop period, and the unit that a great
  * deal of tuning is counted in. Several windows are measured in ticks or
  * slow-ticks rather than in time - the tail and per-worker rate rings, the
