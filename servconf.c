@@ -408,11 +408,11 @@ fill_default_server_options(ServerOptions *options)
 		options->sshd_session_path = xstrdup(_PATH_SSHD_SESSION);
 	if (options->sshd_auth_path == NULL)
 		options->sshd_auth_path = xstrdup(_PATH_SSHD_AUTH);
-	/* HPN: NoneMacEnabled has no effect without NoneEnabled
-         * note this placement of this stanza matters. It has to come after
-         * the macros are run so we have these items in the struct */
+	/* HPN: NoneMacEnabled has no effect without NoneEnabled. This has
+	 * to come after the macros fill the defaults, since an unset option
+	 * is -1 until then. */
 	if (options->nonemac_enabled > 0 && options->none_enabled == 0) {
-		debug ("NoneMac requires NoneEnabled. None MACdisabled.");
+		logit("NoneMacEnabled ignored: requires NoneEnabled");
 		options->nonemac_enabled = 0;
 	}
 
