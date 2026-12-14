@@ -1516,7 +1516,7 @@ source(int argc, char **argv)
 	int len;
 	char hashsum[HASH_LEN+1], test_hashsum[HASH_LEN+1];
 	char inbuf[PATH_MAX + BUF_AND_HASH];
-	size_t insize;
+	size_t insize, inlen;
 	unsigned long long ull;
 	char *match; /* used to communicate fragment match */
 	match = "\0"; /*default is to fail the match. NULL and F both indicate fail*/
@@ -1595,7 +1595,10 @@ syserr:			run_err("%s: %s", name, strerror(errno));
 		fprintf(stderr, "%s: inbuf length %ld buf length %ld\n", hostname, strlen(inbuf), strlen(buf));
 #endif
 		if (resume_flag) { /* get the hash response from the remote */
-			(void) atomicio(read, remin, inbuf, BUF_AND_HASH - 1);
+			/* atomicio() doesn't terminate the buffer and the
+			 * remote may send less than we asked for */
+			inlen = atomicio(read, remin, inbuf, BUF_AND_HASH - 1);
+			inbuf[inlen] = '\0';
 #ifdef DEBUG
 				fprintf(stderr, "%s: we got '%s' in inbuf length %ld buf was %ld\n",
 					hostname, inbuf, strlen(inbuf), strlen(buf));
@@ -1636,10 +1639,17 @@ syserr:			run_err("%s: %s", name, strerror(errno));
 				fprintf (stderr, "%s: received size of %ld\n", hostname, insize);
 #endif
 
-				/* copy the cp pointer byte by byte */
-				int i;
-				for (i = 0; i < HASH_LEN; i++) {
-					strncat(in_hashsum, cp++, 1);
+				/* the hash is a fixed width field, so make sure
+				 * the response actually holds one. in_hashsum
+				 * is calloc'd, so a short response just leaves
+				 * it empty and the comparison below fails */
+				if (strlen(cp) < HASH_LEN) {
+					fprintf(stderr, "%s: hash not present\n",
+						hostname);
+					cp += strlen(cp);
+				} else {
+					memcpy(in_hashsum, cp, HASH_LEN);
+					cp += HASH_LEN;
 				}
 #ifdef DEBUG
 				fprintf (stderr, "%s: in_hashsum '%s'\n", hostname, in_hashsum);
@@ -2129,16 +2139,16 @@ sink(int argc, char **argv, const char *src)
 		fprintf(stderr, "%s: cp is %s\n", hostname, cp);
 #endif
 		if (resume_flag && !dir_flag) {
-			*remote_hashsum = '\0';
-			int i;
-			for (i = 0; i < HASH_LEN; i++) {
-				strncat (remote_hashsum, cp++, 1);
-			}
+			/* the hash is a fixed width field, so make sure the
+			 * record actually holds one before copying it out */
+			if (strlen(cp) <= HASH_LEN || cp[HASH_LEN] != ' ')
+				SCREWUP("hash not delimited");
+			memcpy(remote_hashsum, cp, HASH_LEN);
+			remote_hashsum[HASH_LEN] = '\0';
+			cp += HASH_LEN + 1;
 #ifdef DEBUG
 			fprintf (stderr, "%s: '%s'\n", hostname, remote_hashsum);
 #endif
-			if (!cp || *cp++ != ' ')
-				SCREWUP("hash not delimited");
 		}
 #ifdef DEBUG
 		fprintf(stderr, "%s: cp is %s\n", hostname, cp);
