@@ -365,7 +365,7 @@ static const OSSL_PARAM *aes_mt_gettable_ctx_params(void *cctx, void *provctx)
 
 static int aes_mt_get_ctx_params(void *vctx, OSSL_PARAM params[])
 {
-    struct aes_mt_ctx_st *ctx = EVP_CIPHER_CTX_get_app_data(vctx);
+    struct aes_mt_ctx_st *ctx = vctx;
     int ok = 1;
 
     if (ctx == NULL)
@@ -394,7 +394,7 @@ static const OSSL_PARAM *aes_mt_settable_ctx_params(void *cctx, void *provctx)
 
 static int aes_mt_set_ctx_params(void *vctx, const OSSL_PARAM params[])
 {
-    struct aes_mt_ctx_st *ctx = EVP_CIPHER_CTX_get_app_data(vctx);
+    struct aes_mt_ctx_st *ctx = vctx;
     const OSSL_PARAM *p;
     int ok = 1;
 
@@ -409,8 +409,10 @@ static int aes_mt_set_ctx_params(void *vctx, const OSSL_PARAM params[])
                 ok = 0;
                 continue;
             }
-            /* keylen param is in bytes; the field is in bits */
-            ctx->keylen = keyl * 8;
+            /* the key length is fixed by the cipher, as in OpenSSL's
+             * own AES ciphers. The param is in bytes, the field in bits. */
+            if (keyl * 8 != (size_t)ctx->keylen)
+                ok = 0;
         }
     return ok;
 }

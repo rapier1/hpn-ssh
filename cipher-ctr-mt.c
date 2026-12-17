@@ -9,6 +9,20 @@
  * Based on original OpenSSH AES-CTR cipher. Small portions remain unchanged,
  * Copyright (c) 2003 Markus Friedl <markus@openbsd.org>
  *
+ * Markus Friedl's portions are distributed under the following notice:
+ *
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ *
  * This library or code is free software; you can redistribute it and/or
  * modify it under the terms of the BSD 2 Clause License.
  *
@@ -34,10 +48,6 @@
 #include "xmalloc.h"
 #include "log.h"
 #include <unistd.h>
-/* Report a failed uthash allocation the way xmalloc does, not with a silent
- * exit. */
-#define uthash_fatal(msg)	fatal("%s", msg)
-#include "uthash.h"
 
 /* compatibility with old or broken OpenSSL versions */
 #include "openbsd-compat/openssl-compat.h"
@@ -143,6 +153,8 @@ struct ssh_aes_ctr_ctx_mt
 	const u_char     *orig_key;
 	u_char		  aes_counter[AES_BLOCK_SIZE]; /* 16B */
 	pthread_t	  tid[SSH_CIPHER_THREADS];
+	/* each pregen thread's EVP context, freed after its join */
+	EVP_CIPHER_CTX   *thread_evp[SSH_CIPHER_THREADS];
 	pthread_rwlock_t  tid_lock;
 	struct kq	  q[NUMKQ];
 #ifdef __APPLE__
@@ -151,30 +163,9 @@ struct ssh_aes_ctr_ctx_mt
 #endif /* __APPLE__ */
 };
 
-/* this defines the hash and elements of evp context pointers
- * that are created in thread_loop. We use this to clear and
- * free the contexts in stop_and_prejoin
- */
-struct aes_mt_ctx_ptrs {
-	pthread_t       tid;
-	EVP_CIPHER_CTX *pointer; /* 32 */
-	UT_hash_handle hh;
-};
-
 /* globals */
 /* how we increment the id the structs we create */
 long unsigned int global_struct_id = 0;
-
-/* keep a copy of the pointers created in thread_loop to free later */
-struct aes_mt_ctx_ptrs *evp_ptrs = NULL;
-/* evp_ptrs is a PROCESS-GLOBAL uthash mutated by every pregen thread
- * (HASH_ADD in thread_loop) and read/deleted from the join path.  Each cipher
- * context runs a single pregen thread, but a process has several contexts live
- * at once (send + receive, plus rekeys), so their HASH_ADDs into this shared
- * hash still run concurrently even at SSH_CIPHER_THREADS == 1.  The mutex is
- * therefore required; serialize all access (startup/join only, never the
- * per-block hot path). */
-static pthread_mutex_t evp_ptrs_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /*
  * Add num to counter 'ctr'
@@ -258,21 +249,11 @@ stop_and_join_pregen_threads(struct ssh_aes_ctr_ctx_mt *c)
 			pthread_join(c->tid[i], NULL);
 			pthread_mutex_destroy(&c->q[i].lock);
 			pthread_cond_destroy(&c->q[i].cond);
-			/* this finds the entry in the hash that corresponding to the
-			 * thread id. That's used to find the pointer to the cipher struct
-			 * created in thread_loop. */
-			struct aes_mt_ctx_ptrs *ptr;
-			pthread_mutex_lock(&evp_ptrs_mu);
-			HASH_FIND_INT(evp_ptrs, &c->tid[i], ptr);
-			if (ptr != NULL)
-				EVP_CIPHER_CTX_free(ptr->pointer);
-			else {
-				pthread_mutex_unlock(&evp_ptrs_mu);
-				fatal_f ("Cannot find entry in hash table for thread id");
-			}
-			HASH_DEL(evp_ptrs, ptr);
-			pthread_mutex_unlock(&evp_ptrs_mu);
-			free(ptr);              }
+			/* the thread cannot free its own EVP context, since it may be
+			 * cancelled, so it is freed here once the thread is gone */
+			EVP_CIPHER_CTX_free(c->thread_evp[i]);
+			c->thread_evp[i] = NULL;
+		}
         }
 	pthread_rwlock_destroy(&c->tid_lock);
 }
@@ -297,34 +278,29 @@ thread_loop(void *x)
 	EVP_CIPHER_CTX * volatile aesni_ctx;
 	struct ssh_aes_ctr_ctx_mt *c = x;
 	struct kq *q;
-	struct aes_mt_ctx_ptrs *ptr;
 	int qidx;
 	pthread_t first_tid;
-	int outlen;
+	int outlen, slot;
 	u_char mynull[KQLEN * AES_BLOCK_SIZE];
 	memset(&mynull, 0, KQLEN * AES_BLOCK_SIZE);
 
-	/* get the thread id to see if this is the first one */
+	/* get the thread id to see if this is the first one, and find this
+	 * thread's slot in tid[] */
 	pthread_rwlock_rdlock(&c->tid_lock);
 	first_tid = c->tid[0];
+	for (slot = 0; slot < SSH_CIPHER_THREADS; slot++)
+		if (pthread_equal(pthread_self(), c->tid[slot]))
+			break;
 	pthread_rwlock_unlock(&c->tid_lock);
+	if (slot == SSH_CIPHER_THREADS)
+		fatal_f("pregen thread not found in its context");
 
-	/* create the context for this thread */
+	/* create the context for this thread. Keep the pointer in the
+	 * context struct so stop_and_join_pregen_threads can free it. */
 	aesni_ctx = EVP_CIPHER_CTX_new();
 	if (aesni_ctx == NULL)
 		fatal_f("EVP_CIPHER_CTX_new failed");
-
-	/* keep track of the pointer for the evp in this struct
-	 * so we can free it later. So we place it in a hash indexed on the
-	 * thread id, which is available to us in the free function.
-	 * Note, the thread id isn't necessary unique across rekeys but
-	 * that's okay as they are unique during a key. */
-	ptr = xmalloc(sizeof *ptr); /*freed in stop & prejoin */
-	ptr->tid = pthread_self(); /* index for hash */
-	ptr->pointer = aesni_ctx;
-	pthread_mutex_lock(&evp_ptrs_mu);
-	HASH_ADD_INT(evp_ptrs, tid, ptr);
-	pthread_mutex_unlock(&evp_ptrs_mu);
+	c->thread_evp[slot] = aesni_ctx;
 
 	/* initialize the cipher ctx with the key provided
 	 * determine which cipher to use based on the key size */

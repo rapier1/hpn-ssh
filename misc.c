@@ -3376,3 +3376,33 @@ sort_u64(uint64_t *samples, int count)
 		samples[j] = val;
 	}
 }
+
+/* HPN: portable fast XOR of src with keystream into dest, for the
+ * multithreaded ciphers. memcpy avoids strict-aliasing and alignment UB.
+ * Uses 128-bit chunks on compilers that support __uint128_t (GCC/Clang on
+ * 64-bit platforms), falls back to uint64_t elsewhere. */
+void
+xor_keystream(u_char *dest, const u_char *src, const u_char *keystream,
+    size_t len)
+{
+#if defined(__SIZEOF_INT128__)
+	typedef __uint128_t chunk;
+#else
+	typedef uint64_t chunk;
+#endif
+	size_t i = 0;
+
+	while (i + sizeof(chunk) <= len) {
+		chunk a, b, r;
+
+		memcpy(&a, src + i, sizeof(a));
+		memcpy(&b, keystream + i, sizeof(b));
+		r = a ^ b;
+		memcpy(dest + i, &r, sizeof(r));
+		i += sizeof(chunk);
+	}
+	while (i < len) {
+		dest[i] = src[i] ^ keystream[i];
+		i++;
+	}
+}

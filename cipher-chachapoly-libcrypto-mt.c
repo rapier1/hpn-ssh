@@ -36,6 +36,7 @@
 
 #include "defines.h"
 #include "log.h"
+#include "misc.h"
 #include "sshbuf.h"
 #include "ssherr.h"
 
@@ -444,32 +445,6 @@ chachapoly_new_mt(u_int startseqnr, const u_char * key, u_int keylen)
 	return NULL;
 }
 
-/* Portable FastXOR using memcpy to avoid strict-aliasing and alignment UB.
- * Uses 128-bit chunks on compilers that support __uint128_t (GCC/Clang on
- * 64-bit platforms), falls back to uint64_t elsewhere. */
-static inline void
-fastXOR2(u_char *dest, const u_char *src, const u_char *keystream, u_int len)
-{
-#if defined(__SIZEOF_INT128__)
-	typedef __uint128_t chunk;
-#else
-	typedef uint64_t chunk;
-#endif
-	size_t i = 0;
-	while (i + sizeof(chunk) <= len) {
-		chunk a, b, r;
-		memcpy(&a, src + i, sizeof(a));
-		memcpy(&b, keystream + i, sizeof(b));
-		r = a ^ b;
-		memcpy(dest + i, &r, sizeof(r));
-		i += sizeof(chunk);
-	}
-	while (i < len) {
-		dest[i] = src[i] ^ keystream[i];
-		i++;
-	}
-}
-
 struct manager_thread_args *
 manager_thread(struct manager_thread_args * margs) {
 	/* make sure we have valid data before proceeding */
@@ -644,7 +619,7 @@ chachapoly_crypt_mt(struct chachapoly_ctx_mt *ctx_mt, u_int seqnr, u_char *dest,
 		 * single-threaded cipher does.  This also avoids the
 		 * out-of-bounds read of mainStream past KEYSTREAMLEN. */
 		if (len <= KEYSTREAMLEN) {
-			fastXOR2(dest+aadlen, src+aadlen, ks->mainStream, len);
+			xor_keystream(dest+aadlen, src+aadlen, ks->mainStream, len);
 		} else {
 			u_char ovseq[16];
 			memset(ovseq, 0, sizeof(ovseq));

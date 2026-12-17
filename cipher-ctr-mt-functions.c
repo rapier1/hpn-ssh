@@ -26,17 +26,12 @@
 
 /* only for systems with OSSL 3 */
 #ifdef WITH_OPENSSL3
-#include <stdarg.h>
 #include <string.h>
 #include <openssl/evp.h>
 #include "xmalloc.h"
-#include <unistd.h>
 #include "cipher-ctr-mt-functions.h"
 #include "log.h"
-
-/* for provider error struct */
-#include "ossl3-provider-err.h"
-#include "num.h"
+#include "misc.h"
 
 /* note regarding threads and queues */
 /* initially this cipher was written in a way that
@@ -44,48 +39,36 @@
  * loop. For example, if the key stream queue length was
  * 16k and the cipher block size was 16 bytes it would
  * fill the queue 16 bytes at a time. Mitch Dorrell pointed
- * out that we could fill the queue in once call eliminating
+ * out that we could fill the queue in one call, eliminating the
  * loop and multiple calls to EVP_EncryptUpdate. Doing so
  * dramatically reduced CPU load in the threads and indicated
  * that we could also eliminate most of the threads and queues
- * as it would take far less time for a queue to enter KQ_FULL
+ * as it would take far less time for a queue to enter KQFULL
  * state. As such, we've reduced the number of threads and queues from 2 and 8
- * (respectively) to 1 and 2. We've also elimnated the need to determine the
- * physical number of cores on the system. cjr 10/19/2022
- * Update 2026-07-03: the thread and queue counts are now fixed compile-time
- * constants (SSH_CIPHER_THREADS / NUMKQ = threads + 1).  Testing on loopback -
- * the maximum-throughput regime, since a networked path can only be slower -
- * confirmed one producer thread keeps the queues full at any rate ssh reaches,
- * so the runtime override (SSH_CIPHER_THREADS env var + get_thread_count) was
- * removed. */
+ * (respectively) to 1 and 2. We've also eliminated the need to determine the
+ * physical number of cores on the system. cjr 10/19/2022 */
 
 /*-------------------- TUNABLES --------------------*/
 /* SSH_CIPHER_THREADS (producer threads) and NUMKQ (keystream queues) are
  * compile-time constants defined in cipher-ctr-mt-functions.h. */
+
+/* Pregen thread stack size. Make sure we have enough stack space (under
+ * alpine) and aren't using more than we need (linux). thread_loop keeps the
+ * 512KB mynull buffer on its stack, so the stack must be larger than that: a
+ * 512KB stack crashes and 576KB works. 1024KB gives us a little headroom if
+ * we need it. */
+#define STACK_SIZE (1024 * 1024)
 /*-------------------- END TUNABLES --------------------*/
 
 /* globals */
-/* how we increment the id the structs we create */
-long unsigned int global_struct_id = 0;
-
-/* keep a copy of the pointers created in thread_loop to free later */
-struct aes_mt_ctx_ptrs *evp_ptrs = NULL;
-/* evp_ptrs is a PROCESS-GLOBAL uthash mutated by every pregen thread
- * (HASH_ADD in thread_loop) and read/deleted from the join path.  Each cipher
- * context runs a single pregen thread, but a process has several contexts live
- * at once (send + receive, plus rekeys), so their HASH_ADDs into this shared
- * hash still run concurrently even at SSH_CIPHER_THREADS == 1.  The mutex is
- * therefore required; serialize all access (startup/join only, never the
- * per-block hot path). */
-static pthread_mutex_t evp_ptrs_mu = PTHREAD_MUTEX_INITIALIZER;
+/* how we increment the id of the structs we create */
+static long unsigned int global_struct_id = 0;
 
 /* private functions */
 
-/*
- * Add num to counter 'ctr'
- */
+/* Add num to counter 'ctr' */
 static void
-ssh_ctr_add(u_char *ctr, uint32_t num, u_int len)
+ssh_ctr_add(u_char *ctr, uint32_t num, size_t len)
 {
 	int i;
 	uint16_t n;
@@ -98,22 +81,21 @@ ssh_ctr_add(u_char *ctr, uint32_t num, u_int len)
 	}
 }
 
-/*
- * Threads may be cancelled in a pthread_cond_wait, we must free the mutex
- */
+/* Threads may be cancelled in a pthread_cond_wait, or exit through
+ * thread_loop_check_exit with the queue lock held, so we must free the
+ * mutex. */
 static void
 thread_loop_cleanup(void *x)
 {
 	pthread_mutex_unlock((pthread_mutex_t *)x);
 }
 
-/* Check if we should exit, we are doing both cancel and exit condition
+/* Check if we should exit. We are doing both cancel and exit condition
  * since threads can fail to notice that they have been cancelled: on OSX
  * natively, and on any platform when running under valgrind, whose
  * scheduler does not deliver a cancel to a thread parked in
  * pthread_cond_wait(). We want a backup to make sure that we won't hang
- * when the main process join()-s the cancelled thread.
- */
+ * when the main process joins the cancelled thread. */
 static void
 thread_loop_check_exit(struct aes_mt_ctx_st *aes_mt_ctx)
 {
@@ -127,26 +109,27 @@ thread_loop_check_exit(struct aes_mt_ctx_st *aes_mt_ctx)
 		pthread_exit(NULL);
 }
 
-/*
- * Helper function to terminate the helper threads
- */
+/* Helper function to terminate the helper threads and free their EVP
+ * contexts */
 static void
 stop_and_join_pregen_threads(struct aes_mt_ctx_st *aes_mt_ctx)
 {
 	int i;
+
+	/* the threads only run once both the key and the IV are set */
+	if (aes_mt_ctx->state != (HAVE_KEY | HAVE_IV))
+		return;
 
 	/* notify threads that they should exit */
 	pthread_rwlock_wrlock(&aes_mt_ctx->stop_lock);
 	aes_mt_ctx->exit_flag = 1;
 	pthread_rwlock_unlock(&aes_mt_ctx->stop_lock);
 
-	/*
-	 * Wake anything parked in pthread_cond_wait() so that it rechecks
+	/* Wake anything parked in pthread_cond_wait() so that it rechecks
 	 * the exit flag and leaves via thread_loop_check_exit(). Without
 	 * this a parked thread can only be removed by pthread_cancel(),
 	 * which leaves the join below blocked indefinitely whenever that
-	 * cancel is not delivered.
-	 */
+	 * cancel is not delivered. */
 	for (i = 0; i < NUMKQ; i++) {
 		pthread_mutex_lock(&aes_mt_ctx->q[i].lock);
 		pthread_cond_broadcast(&aes_mt_ctx->q[i].cond);
@@ -155,80 +138,56 @@ stop_and_join_pregen_threads(struct aes_mt_ctx_st *aes_mt_ctx)
 
 	/* Cancel pregen threads */
 	for (i = 0; i < SSH_CIPHER_THREADS; i++) {
-		debug_f ("Canceled %lu (%lu,%d)", aes_mt_ctx->tid[i], aes_mt_ctx->struct_id,
-		       aes_mt_ctx->id[i]);
+		debug_f("Canceled %lu (%lu, %d)", (u_long)aes_mt_ctx->tid[i],
+		    aes_mt_ctx->struct_id, i);
 		pthread_cancel(aes_mt_ctx->tid[i]);
 	}
 	for (i = 0; i < SSH_CIPHER_THREADS; i++) {
-		if (pthread_kill(aes_mt_ctx->tid[i], 0) != 0)
-			debug3("AES-CTR MT pthread_join failure: Invalid thread id %lu in %s",
-			       aes_mt_ctx->tid[i], __func__);
-		else {
-			debug_f ("Joining %lu (%lu, %d)", aes_mt_ctx->tid[i], aes_mt_ctx->struct_id,
-				 aes_mt_ctx->id[i]);
-			pthread_join(aes_mt_ctx->tid[i], NULL);
-			/* this finds the entry in the hash that corresponding to the
-			 * thread id. That's used to find the pointer to the cipher struct
-			 * created in thread_loop. */
-			struct aes_mt_ctx_ptrs *ptr;
-			pthread_mutex_lock(&evp_ptrs_mu);
-			HASH_FIND_INT(evp_ptrs, &aes_mt_ctx->tid[i], ptr);
-			if (ptr != NULL)
-				EVP_CIPHER_CTX_free(ptr->pointer);
-			else {
-				pthread_mutex_unlock(&evp_ptrs_mu);
-				fatal_f ("Cannot find entry in hash table for thread id");
-			}
-			HASH_DEL(evp_ptrs, ptr);
-			pthread_mutex_unlock(&evp_ptrs_mu);
-			free(ptr);
-                }
-        }
-	pthread_rwlock_destroy(&aes_mt_ctx->tid_lock);
+		debug_f("Joining %lu (%lu, %d)", (u_long)aes_mt_ctx->tid[i],
+		    aes_mt_ctx->struct_id, i);
+		pthread_join(aes_mt_ctx->tid[i], NULL);
+		/* the thread cannot free its own EVP context, since it may be
+		 * cancelled, so it is freed here once the thread is gone */
+		EVP_CIPHER_CTX_free(aes_mt_ctx->thread_evp[i]);
+		aes_mt_ctx->thread_evp[i] = NULL;
+	}
 }
 
-/*
- * The life of a pregen thread:
+/* The life of a pregen thread:
  *    Find empty keystream queues and fill them using their counter.
- *    When done, update counter for the next fill.
- */
+ *    When done, update counter for the next fill. */
 static void *
 thread_loop(void *job)
 {
 	EVP_CIPHER_CTX * volatile evp_ctx;
 	struct aes_mt_ctx_st *aes_mt_ctx = job;
+	const EVP_CIPHER *type;
 	struct kq *q;
-	struct aes_mt_ctx_ptrs *ptr;
 	pthread_t first_tid;
-	int outlen;
+	int outlen, slot;
 	u_char mynull[KQLEN * AES_BLOCK_SIZE];
 	memset(&mynull, 0, KQLEN * AES_BLOCK_SIZE);
 
-	/* get the thread id to see if this is the first one */
+	/* get the thread id to see if this is the first one, and find this
+	 * thread's slot in tid[] */
 	pthread_rwlock_rdlock(&aes_mt_ctx->tid_lock);
 	first_tid = aes_mt_ctx->tid[0];
+	for (slot = 0; slot < SSH_CIPHER_THREADS; slot++)
+		if (pthread_equal(pthread_self(), aes_mt_ctx->tid[slot]))
+			break;
 	pthread_rwlock_unlock(&aes_mt_ctx->tid_lock);
+	if (slot == SSH_CIPHER_THREADS)
+		fatal_f("pregen thread not found in its context");
 
-	/* create the context for this thread */
+	/* create the context for this thread. Keep the pointer in the
+	 * context struct so stop_and_join_pregen_threads can free it. */
 	evp_ctx = EVP_CIPHER_CTX_new();
 	if (evp_ctx == NULL)
 		fatal_f("EVP_CIPHER_CTX_new failed");
-
-	/* keep track of the pointer for the evp in this struct
-	 * so we can free it later. So we place it in a hash indexed on the
-	 * thread id, which is available to us in the free function.
-	 * Note, the thread id isn't necessary unique across rekeys but
-	 * that's okay as they are unique during a key. */
-	ptr = xmalloc(sizeof *ptr); /*freed in stop & prejoin */
-	ptr->tid = pthread_self(); /* index for hash */
-	ptr->pointer = evp_ctx;
-	pthread_mutex_lock(&evp_ptrs_mu);
-	HASH_ADD_INT(evp_ptrs, tid, ptr);
-	pthread_mutex_unlock(&evp_ptrs_mu);
+	aes_mt_ctx->thread_evp[slot] = evp_ctx;
 
 	/* initialize the cipher ctx with the key provided
 	 * determine which cipher to use based on the key size */
-	const EVP_CIPHER *type;
 	if (aes_mt_ctx->keylen == 256)
 		type = EVP_aes_256_ctr();
 	else if (aes_mt_ctx->keylen == 128)
@@ -236,14 +195,13 @@ thread_loop(void *job)
 	else if (aes_mt_ctx->keylen == 192)
 		type = EVP_aes_192_ctr();
 	else
-		fatal("Invalid key length of %d in AES CTR MT. Exiting", aes_mt_ctx->keylen);
-	if (!EVP_EncryptInit_ex(evp_ctx, type, NULL, aes_mt_ctx->orig_key, NULL))
+		fatal("Invalid key length of %d in AES CTR MT. Exiting",
+		    aes_mt_ctx->keylen);
+	if (!EVP_EncryptInit_ex(evp_ctx, type, NULL, aes_mt_ctx->key, NULL))
 		fatal_f("EVP_EncryptInit_ex (key) failed");
 
-	/*
-	 * Handle the special case of startup, one thread must fill
-	 * the first KQ then mark it as draining. Lock held throughout.
-	 */
+	/* Handle the special case of startup, one thread must fill
+	 * the first KQ then mark it as draining. Lock held throughout. */
 	if (pthread_equal(pthread_self(), first_tid)) {
 		/* get the first element of the key queue struct */
 		q = &aes_mt_ctx->q[0];
@@ -253,10 +211,12 @@ thread_loop(void *job)
 			/* set the initial counter */
 			if (!EVP_EncryptInit_ex(evp_ctx, NULL, NULL, NULL, q->ctr))
 				fatal_f("EVP_EncryptInit_ex (ctr) failed");
-			/* encipher a block sized null string (mynull) with the key. This
+			/* encipher a queue-sized null string (mynull) with the key. This
 			 * returns the keystream because xoring the keystream
-			 * against null returns the keystream. Store that in the appropriate queue */
-			if (!EVP_EncryptUpdate(evp_ctx, q->keys[0], &outlen, mynull, KQLEN * AES_BLOCK_SIZE))
+			 * against null returns the keystream. Store that
+			 * in the appropriate queue */
+			if (!EVP_EncryptUpdate(evp_ctx, q->keys[0], &outlen,
+			    mynull, KQLEN * AES_BLOCK_SIZE))
 				fatal_f("EVP_EncryptUpdate failed");
 			/* Update the aes counter */
 			ssh_ctr_add(q->ctr, KQLEN * NUMKQ, AES_BLOCK_SIZE);
@@ -267,20 +227,16 @@ thread_loop(void *job)
 		pthread_mutex_unlock(&q->lock);
 	}
 
-	/*
-	 * Normal case is to find empty queues and fill them, skipping over
-	 * queues already filled by other threads and stopping to wait for
-	 * a draining queue to become empty.
+	/* Normal case is to fill the queues in order, waiting at each one
+	 * until the consumer has drained it and marked it empty. This
+	 * assumes one pregen thread. A second thread would wait on the queue
+	 * the first is filling instead of moving on to the next, so more
+	 * than one would need a new queue model.
 	 *
-	 * Multiple threads may be waiting on a draining queue and awoken
-	 * when empty. The first thread to wake will mark it as filling,
-	 * others will move on to fill, skip, or wait on the next queue.
-	 * We init qidx here because if we do it at the top of the function
-	 * we get a warning about it possibly being clobbered. The exact reason
-	 * doesn't make a lot of sense but it has to happen after the
-	 * first pthread_rwlock_rdlock(). Might have something to do with
-	 * incorrect compiler optimizations.
-	 */
+	 * qidx is declared here, not at the top of the function, because
+	 * some GCC versions warn that it might be clobbered there.
+	 * pthread_cleanup_push expands to a setjmp on glibc, and
+	 * -Wclobbered flags locals that stay live across a setjmp. */
 	int qidx;
 	for (qidx = 1;; qidx = (qidx + 1) % NUMKQ) {
 		/* Check if I was cancelled, also checked in cond_wait */
@@ -289,27 +245,21 @@ thread_loop(void *job)
 		/* Check if we should exit as well */
 		thread_loop_check_exit(aes_mt_ctx);
 
-		/* Lock queue and block if its draining */
+		/* Lock queue and wait until the consumer has emptied it. A
+		 * full queue is waited on too. When both queues are full,
+		 * skipping would spin until the consumer takes one. */
 		q = &aes_mt_ctx->q[qidx];
 		pthread_mutex_lock(&q->lock);
 		pthread_cleanup_push(thread_loop_cleanup, &q->lock);
-		while (q->qstate == KQDRAINING || q->qstate == KQINIT) {
+		while (q->qstate != KQEMPTY) {
 			thread_loop_check_exit(aes_mt_ctx);
 			pthread_cond_wait(&q->cond, &q->lock);
 		}
 		pthread_cleanup_pop(0);
 
-		/* If filling or full, somebody else got it, skip */
-		if (q->qstate != KQEMPTY) {
-			pthread_mutex_unlock(&q->lock);
-			continue;
-		}
-
-		/*
-		 * Empty, let's fill it.
+		/* Empty, let's fill it.
 		 * Queue lock is relinquished while we do this so others
-		 * can see that it's being filled.
-		 */
+		 * can see that it's being filled. */
 		q->qstate = KQFILLING;
 		pthread_cond_broadcast(&q->cond);
 		pthread_mutex_unlock(&q->lock);
@@ -319,7 +269,8 @@ thread_loop(void *job)
 			fatal_f("EVP_EncryptInit_ex (ctr) failed");
 
 		/* see corresponding block above for useful comments */
-		if (!EVP_EncryptUpdate(evp_ctx, q->keys[0], &outlen, mynull, KQLEN * AES_BLOCK_SIZE))
+		if (!EVP_EncryptUpdate(evp_ctx, q->keys[0], &outlen, mynull,
+		    KQLEN * AES_BLOCK_SIZE))
 			fatal_f("EVP_EncryptUpdate failed");
 
 		/* Re-lock, mark full and signal consumer */
@@ -337,141 +288,95 @@ thread_loop(void *job)
 /* Our version of the EVP functions
  * these are public as they are used by the provider */
 
-/* instantiate the cipher context.
- * in this we create the EVP ctx and the AES ctx, setup the AES ctx
- * initialize the EVP and then attach the AES ctx to the EVP ctx.
- * The *only* difference between aes_mt_newctx_256|192|128 is the
- * keylength of the cipher used in EVP_CipherInit
- * parameters: provider context
- * returns: EVP context
- */
-/* honestly the way this works makes me think that there has to be
- * a better way of doing this however, I've yet to find one that doesn't
- * involve more madness. I think that's mostly becase I don't understand
- * how params work properly. I feel like I should be able to use them
- * to specify the key length but until then... */
-/* Note: newctx returns the EVP_CIPHER_CTX, not the aes_mt_ctx_st directly.
- * The aes_mt_ctx_st is attached as app_data and retrieved with
- * EVP_CIPHER_CTX_get_app_data() in the other callbacks. The key length
- * comes in through the provider keylen param (set_ctx_params, in bytes),
- * is stored in aes_mt_ctx_st->keylen in bits, and selects the cipher in
- * the keyschedule below. Setting keylen through the params previously
- * looked broken only because get/set_ctx_params cast the context to the
- * wrong type; that was fixed 2026-06-29.*/
-void *aes_mt_newctx_256(void *provctx)
+/* Allocate a cipher context for one AES key size and set up its locks.
+ * This context is the provider-side cipher context: libcrypto keeps the
+ * pointer newctx returns and passes it back to every other cipher callback.
+ * keybits is 128, 192 or 256, and selects the cipher in thread_loop. */
+static void *
+aes_mt_newctx(void *provctx, int keybits)
 {
-	struct aes_mt_ctx_st *aes_mt_ctx = xmalloc(sizeof(*aes_mt_ctx));
-	memset(aes_mt_ctx, 0, sizeof(*aes_mt_ctx));
-	EVP_CIPHER_CTX *evp_ctx = EVP_CIPHER_CTX_new();
-
-	if ((aes_mt_ctx != NULL) && (evp_ctx != NULL)) {
-		pthread_rwlock_init(&aes_mt_ctx->tid_lock, NULL);
-		pthread_rwlock_init(&aes_mt_ctx->stop_lock, NULL);
-		aes_mt_ctx->exit_flag = 0;
-
-		aes_mt_ctx->state = HAVE_NONE;
-
-		/* initialize the mutexs and conditions for each lock in our struct */
-		for (int i = 0; i < NUMKQ; i++) {
-			pthread_mutex_init(&aes_mt_ctx->q[i].lock, NULL);
-			pthread_cond_init(&aes_mt_ctx->q[i].cond, NULL);
-		}
-		aes_mt_ctx->provctx = provctx;
-		EVP_CipherInit(evp_ctx, EVP_aes_256_ctr(), NULL, NULL, 0);
-		EVP_CIPHER_CTX_set_app_data(evp_ctx, aes_mt_ctx);
-		return evp_ctx;
-	}
-	return NULL;
-}
-
-void *aes_mt_newctx_192(void *provctx)
-{
-	struct aes_mt_ctx_st *aes_mt_ctx = xmalloc(sizeof(*aes_mt_ctx));
-	memset(aes_mt_ctx, 0, sizeof(*aes_mt_ctx));
-	EVP_CIPHER_CTX *evp_ctx = EVP_CIPHER_CTX_new();
-
-	if ((aes_mt_ctx != NULL) && (evp_ctx != NULL)) {
-		pthread_rwlock_init(&aes_mt_ctx->tid_lock, NULL);
-		pthread_rwlock_init(&aes_mt_ctx->stop_lock, NULL);
-		aes_mt_ctx->exit_flag = 0;
-
-		aes_mt_ctx->state = HAVE_NONE;
-
-		/* initialize the mutexs and conditions for each lock in our struct */
-		for (int i = 0; i < NUMKQ; i++) {
-			pthread_mutex_init(&aes_mt_ctx->q[i].lock, NULL);
-			pthread_cond_init(&aes_mt_ctx->q[i].cond, NULL);
-		}
-		aes_mt_ctx->provctx = provctx;
-		EVP_CipherInit(evp_ctx, EVP_aes_192_ctr(), NULL, NULL, 0);
-		EVP_CIPHER_CTX_set_app_data(evp_ctx, aes_mt_ctx);
-		return evp_ctx;
-	}
-	return NULL;
-}
-
-void *aes_mt_newctx_128(void *provctx)
-{
-	struct aes_mt_ctx_st *aes_mt_ctx = xmalloc(sizeof(*aes_mt_ctx));
-	memset(aes_mt_ctx, 0, sizeof(*aes_mt_ctx));
-	EVP_CIPHER_CTX *evp_ctx = EVP_CIPHER_CTX_new();
-
-	if ((aes_mt_ctx != NULL) && (evp_ctx != NULL)) {
-		pthread_rwlock_init(&aes_mt_ctx->tid_lock, NULL);
-		pthread_rwlock_init(&aes_mt_ctx->stop_lock, NULL);
-		aes_mt_ctx->exit_flag = 0;
-
-		aes_mt_ctx->state = HAVE_NONE;
-
-		/* initialize the mutexs and conditions for each lock in our struct */
-		for (int i = 0; i < NUMKQ; i++) {
-			pthread_mutex_init(&aes_mt_ctx->q[i].lock, NULL);
-			pthread_cond_init(&aes_mt_ctx->q[i].cond, NULL);
-		}
-		aes_mt_ctx->provctx = provctx;
-		EVP_CipherInit(evp_ctx, EVP_aes_128_ctr(), NULL, NULL, 0);
-		EVP_CIPHER_CTX_set_app_data(evp_ctx, aes_mt_ctx);
-		return evp_ctx;
-	}
-	return NULL;
-}
-
-/* this function expects a void but we need the actual context
- * to get the app_data.
- */
-void aes_mt_freectx(void *vevp_ctx)
-{
-	EVP_CIPHER_CTX *evp_ctx = vevp_ctx;
 	struct aes_mt_ctx_st *aes_mt_ctx;
 
-	if ((aes_mt_ctx = EVP_CIPHER_CTX_get_app_data(evp_ctx)) != NULL) {
-		stop_and_join_pregen_threads(aes_mt_ctx);
-
-		memset(aes_mt_ctx, 0, sizeof(*aes_mt_ctx));
-		free(aes_mt_ctx);
-		EVP_CIPHER_CTX_set_app_data(evp_ctx, NULL);
+	aes_mt_ctx = xcalloc(1, sizeof(*aes_mt_ctx));
+	pthread_rwlock_init(&aes_mt_ctx->tid_lock, NULL);
+	pthread_rwlock_init(&aes_mt_ctx->stop_lock, NULL);
+	/* initialize the mutexes and conditions for each lock in our struct */
+	for (int i = 0; i < NUMKQ; i++) {
+		pthread_mutex_init(&aes_mt_ctx->q[i].lock, NULL);
+		pthread_cond_init(&aes_mt_ctx->q[i].cond, NULL);
 	}
-	EVP_CIPHER_CTX_free(evp_ctx);
+	aes_mt_ctx->provctx = provctx;
+	aes_mt_ctx->keylen = keybits;
+	aes_mt_ctx->state = HAVE_NONE;
+	return aes_mt_ctx;
 }
 
-/* this function takes the EVP context, gets the AES context
- * and starts the various threads we need */
-int aes_mt_start_threads(void *vevp_ctx, const u_char *key,
-			 size_t keylen, const u_char *iv,
-			 size_t ivlen, const OSSL_PARAM *ossl_params)
+/* The newctx entry points. OSSL's newctx callback gets only the provider
+ * context, so each key size needs its own function. */
+void *
+aes_mt_newctx_256(void *provctx)
 {
-	EVP_CIPHER_CTX *evp_ctx = vevp_ctx;
-	struct aes_mt_ctx_st *aes_mt_ctx;
+	return aes_mt_newctx(provctx, 256);
+}
 
+void *
+aes_mt_newctx_192(void *provctx)
+{
+	return aes_mt_newctx(provctx, 192);
+}
 
-	/* get the initial state of aes_mt_ctx (our cipher stream struct) */
- 	if ((aes_mt_ctx = EVP_CIPHER_CTX_get_app_data(evp_ctx)) == NULL) {
+void *
+aes_mt_newctx_128(void *provctx)
+{
+	return aes_mt_newctx(provctx, 128);
+}
+
+/* Stop the pregen threads and free a cipher context. */
+void
+aes_mt_freectx(void *vctx)
+{
+	struct aes_mt_ctx_st *aes_mt_ctx = vctx;
+
+	if (aes_mt_ctx == NULL)
+		return;
+	stop_and_join_pregen_threads(aes_mt_ctx);
+
+	pthread_rwlock_destroy(&aes_mt_ctx->tid_lock);
+	pthread_rwlock_destroy(&aes_mt_ctx->stop_lock);
+	for (int i = 0; i < NUMKQ; i++) {
+		pthread_mutex_destroy(&aes_mt_ctx->q[i].lock);
+		pthread_cond_destroy(&aes_mt_ctx->q[i].cond);
+	}
+	freezero(aes_mt_ctx, sizeof(*aes_mt_ctx));
+}
+
+/* The provider's encrypt and decrypt init. libcrypto may pass the key and
+ * the IV in separate calls, so collect them in the context and start the
+ * pregen threads once both are set. Returns 0 if a key or IV length does not
+ * match the cipher. */
+int
+aes_mt_start_threads(void *vctx, const u_char *key, size_t keylen,
+    const u_char *iv, size_t ivlen, const OSSL_PARAM *ossl_params)
+{
+	struct aes_mt_ctx_st *aes_mt_ctx = vctx;
+	pthread_attr_t attr;
+
+	if (aes_mt_ctx == NULL)
 		fatal("Missing AES MT context data!");
+	if (key != NULL && keylen * 8 != (size_t)aes_mt_ctx->keylen) {
+		error_f("key length %zu does not match the cipher's %d",
+		    keylen, aes_mt_ctx->keylen / 8);
+		return 0;
+	}
+	if (iv != NULL && ivlen != AES_BLOCK_SIZE) {
+		error_f("IV length %zu, expected %d", ivlen, AES_BLOCK_SIZE);
+		return 0;
 	}
 
 	/* we are initializing but the current structure already
 	 * has an IV and key so we want to kill the existing key data
-	 * and start over. This is important when we need to rekey the data stream */
+	 * and start over. hpnssh makes a new context for every rekey, so this
+	 * only runs when a caller re-initializes an existing context. */
 	if (aes_mt_ctx->state == (HAVE_KEY | HAVE_IV)) {
 		/* tell the pregen threads to exit */
 		stop_and_join_pregen_threads(aes_mt_ctx);
@@ -485,10 +390,8 @@ int aes_mt_start_threads(void *vevp_ctx, const u_char *key,
 
 	/* set the initial key for this key stream queue */
 	if (key != NULL) {
-		/* keylen is stored in bits here for the keyschedule selector
-		 * below; the provider get/set_ctx_params convert to/from bytes */
-		aes_mt_ctx->keylen = EVP_CIPHER_CTX_key_length(evp_ctx) * 8;
-		aes_mt_ctx->orig_key = key;
+		/* keep a copy, so the threads never read the caller's buffer */
+		memcpy(aes_mt_ctx->key, key, keylen);
 		aes_mt_ctx->state |= HAVE_KEY;
 	}
 
@@ -500,7 +403,7 @@ int aes_mt_start_threads(void *vevp_ctx, const u_char *key,
 	}
 
 	if (aes_mt_ctx->state == (HAVE_KEY | HAVE_IV)) {
-		/* Clear queues */
+		/* Reset the queues */
 		/* set the first key in the key queue to the current counter */
 		memcpy(aes_mt_ctx->q[0].ctr, aes_mt_ctx->aes_counter, AES_BLOCK_SIZE);
 		/* indicate that it needs to be initialized */
@@ -516,29 +419,21 @@ int aes_mt_start_threads(void *vevp_ctx, const u_char *key,
 		aes_mt_ctx->ridx = 0;
 		aes_mt_ctx->struct_id = global_struct_id++;
 
-		/* Start threads. Make sure we have enough stack space (under alpine)
-		* and aren't using more than we need (linux). This can be as low as
-		* 512KB but that's a minimum. 1024KB gives us a little headroom if we
-		* need it */
-#define STACK_SIZE (1024 * 1024)
-                pthread_attr_t attr;
-                pthread_attr_init(&attr);
-                pthread_attr_setstacksize(&attr, STACK_SIZE);
+		/* Start threads, with the stack size from STACK_SIZE */
+		pthread_attr_init(&attr);
+		pthread_attr_setstacksize(&attr, STACK_SIZE);
 		for (int i = 0; i < SSH_CIPHER_THREADS; i++) {
 			pthread_rwlock_wrlock(&aes_mt_ctx->tid_lock);
-			if (pthread_create(&aes_mt_ctx->tid[i], &attr, thread_loop, aes_mt_ctx) != 0)
-				fatal ("AES-CTR MT Could not create thread in %s", __func__);
-			else {
-				aes_mt_ctx->id[i] = i;
-				debug_f ("AES-CTR MT spawned a thread with id %lu (%lu, %d)",
-					 aes_mt_ctx->tid[i], aes_mt_ctx->struct_id,
-					 aes_mt_ctx->id[i]);
-			}
+			if (pthread_create(&aes_mt_ctx->tid[i], &attr,
+			    thread_loop, aes_mt_ctx) != 0)
+				fatal_f("AES-CTR MT could not create thread");
+			debug_f("AES-CTR MT spawned a thread with id %lu (%lu, %d)",
+			    (u_long)aes_mt_ctx->tid[i], aes_mt_ctx->struct_id, i);
 			pthread_rwlock_unlock(&aes_mt_ctx->tid_lock);
 		}
 		pthread_attr_destroy(&attr);
 		pthread_mutex_lock(&aes_mt_ctx->q[0].lock);
-		/* wait for all of the threads to be initialized */
+		/* wait for the first thread to fill queue 0 */
 		while (aes_mt_ctx->q[0].qstate == KQINIT)
 			pthread_cond_wait(&aes_mt_ctx->q[0].cond, &aes_mt_ctx->q[0].lock);
 		pthread_mutex_unlock(&aes_mt_ctx->q[0].lock);
@@ -546,36 +441,18 @@ int aes_mt_start_threads(void *vevp_ctx, const u_char *key,
 	return 1;
 }
 
-/* this should correspond to ssh_aes_ctr
- * OSSL_CORE_MAKE_FUNC(int, cipher_cipher,
- *                     (void *cctx,
- *                     unsigned char *out, size_t *outl, size_t outsize,
- *                     const unsigned char *in, size_t inl))
- */
-
-int aes_mt_do_cipher(void *vevp_ctx,
-			    u_char *dest, size_t *destlen, size_t destsize,
-			    const u_char *src, size_t len)
+/* The provider's cipher_update, the counterpart of ssh_aes_ctr in
+ * cipher-ctr-mt.c. XOR the input with the keystream the pregen threads
+ * queued, and hand each drained queue back to them. */
+int
+aes_mt_do_cipher(void *vctx, u_char *dest, size_t *destlen, size_t destsize,
+    const u_char *src, size_t len)
 {
-	typedef union {
-#ifdef CIPHER_INT128_OK
-		__uint128_t *u128;
-#endif
-		uint64_t *u64;
-		uint32_t *u32;
-		uint8_t *u8;
-		const uint8_t *cu8;
-		uintptr_t u;
-	} ptrs_t;
-	ptrs_t destp, srcp, bufp;
-	uintptr_t align;
 	struct aes_mt_ctx_st *aes_mt_ctx;
-	struct kq *q, *oldq;
+	struct kq *q;
+	size_t n;
 	int ridx;
-	u_char *buf;
-	EVP_CIPHER_CTX *evp_ctx = vevp_ctx;
-	uint64_t src_a, key_a;
-	
+
 	/* CTR output length equals input length; report it per the OSSL
 	 * update/cipher contract. Current callers on the EVP_Cipher path
 	 * ignore the count, but the contract requires *destlen to be set. */
@@ -585,69 +462,36 @@ int aes_mt_do_cipher(void *vevp_ctx,
 	if (len == 0)
 		return 1;
 
-	if ((aes_mt_ctx = EVP_CIPHER_CTX_get_app_data(evp_ctx)) == NULL)
+	/* ridx counts whole keystream blocks and keeps no partial-block
+	 * offset, so refuse anything else rather than run past the buffers */
+	if (len % AES_BLOCK_SIZE != 0 || destsize < len)
+		return 0;
+
+	if ((aes_mt_ctx = vctx) == NULL)
 		return 0;
 
 	q = &aes_mt_ctx->q[aes_mt_ctx->qidx];
 	ridx = aes_mt_ctx->ridx;
 
-	/* src already padded to block multiple */
-	srcp.cu8 = src;
-	destp.u8 = dest;
-	do { /* do until len is 0 */
-		buf = q->keys[ridx];
-		bufp.u8 = buf;
-
-		/* figure out the alignment on the fly */
-#ifdef CIPHER_UNALIGNED_OK
-		align = 0;
-#else
-		align = destp.u | srcp.u | bufp.u;
-#endif
-
-		/* XOR src against keystream (buf). Use memcpy to
-		 * avoid strict aliasing UB when type-punning through
-		 * wider integer types. The compiler optimizes these
-		 * fixed-size memcpys into register loads. */
-#ifdef CIPHER_INT128_OK
-		if ((align & 0xf) == 0) {
-			__uint128_t s128, k128, d128;
-			memcpy(&s128, srcp.u8, sizeof(s128));
-			memcpy(&k128, bufp.u8, sizeof(k128));
-			d128 = s128 ^ k128;
-			memcpy(destp.u8, &d128, sizeof(d128));
-		} else
-#endif
-		if ((align & 0x7) == 0) {
-			uint64_t dst_a;
-			memcpy(&src_a, srcp.u8, sizeof(uint64_t));
-			memcpy(&key_a, bufp.u8, sizeof(uint64_t));
-			dst_a = src_a ^ key_a;
-			memcpy(destp.u8, &dst_a, sizeof(uint64_t));
-			memcpy(&src_a, srcp.u8 + 8, sizeof(uint64_t));
-			memcpy(&key_a, bufp.u8 + 8, sizeof(uint64_t));
-			dst_a = src_a ^ key_a;
-			memcpy(destp.u8 + 8, &dst_a, sizeof(uint64_t));
-		} else
-		if ((align & 0x3) == 0) {
-			destp.u32[0] = srcp.u32[0] ^ bufp.u32[0];
-			destp.u32[1] = srcp.u32[1] ^ bufp.u32[1];
-			destp.u32[2] = srcp.u32[2] ^ bufp.u32[2];
-			destp.u32[3] = srcp.u32[3] ^ bufp.u32[3];
-		} else {
-			/*1 byte at a time*/
-			size_t i;
-			for (i = 0; i < AES_BLOCK_SIZE; ++i)
-				dest[i] = src[i] ^ buf[i];
-		}
-
-		/* inc/decrement the pointers by the block size (16)*/
-		destp.u += AES_BLOCK_SIZE;
-		srcp.u += AES_BLOCK_SIZE;
+	while (len > 0) {
+		/* XOR as many blocks as the current queue still holds. keys[]
+		 * is one contiguous array, so that run is a single buffer. */
+		n = MINIMUM(len, (size_t)(KQLEN - ridx) * AES_BLOCK_SIZE);
+		xor_keystream(dest, src, q->keys[ridx], n);
+		dest += n;
+		src += n;
+		len -= n;
 
 		/* Increment read index, switch queues on rollover */
-		if ((ridx = (ridx + 1) % KQLEN) == 0) {
-			oldq = q;
+		if ((ridx = (ridx + n / AES_BLOCK_SIZE) % KQLEN) == 0) {
+			/* Release the drained queue before waiting on the
+			 * next one, so the pregen thread can refill it while
+			 * we wait. Every block in it has been used. Like
+			 * thread_loop, this assumes one pregen thread. */
+			pthread_mutex_lock(&q->lock);
+			q->qstate = KQEMPTY;
+			pthread_cond_broadcast(&q->cond);
+			pthread_mutex_unlock(&q->lock);
 
 			/* Mark next queue draining, may need to wait */
 			aes_mt_ctx->qidx = (aes_mt_ctx->qidx + 1) % NUMKQ;
@@ -659,14 +503,8 @@ int aes_mt_do_cipher(void *vevp_ctx,
 			q->qstate = KQDRAINING;
 			pthread_cond_broadcast(&q->cond);
 			pthread_mutex_unlock(&q->lock);
-
-			/* Mark consumed queue empty and signal producers */
-			pthread_mutex_lock(&oldq->lock);
-			oldq->qstate = KQEMPTY;
-			pthread_cond_broadcast(&oldq->cond);
-			pthread_mutex_unlock(&oldq->lock);
 		}
-	} while (len -= AES_BLOCK_SIZE);
+	}
 	aes_mt_ctx->ridx = ridx;
 	return 1;
 }
