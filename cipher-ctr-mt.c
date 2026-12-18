@@ -467,7 +467,7 @@ ssh_aes_ctr_init(EVP_CIPHER_CTX *ctx, const u_char *key, const u_char *iv,
 
 	/* set up the initial state of c (our cipher stream struct) */
 	if ((c = EVP_CIPHER_CTX_get_app_data(ctx)) == NULL) {
-		c = xmalloc(sizeof(*c));
+		c = xcalloc(1, sizeof(*c));
 		pthread_rwlock_init(&c->tid_lock, NULL);
 		pthread_rwlock_init(&c->stop_lock, NULL);
 		c->exit_flag = 0;
