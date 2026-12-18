@@ -121,6 +121,8 @@ struct aes_mt_ctx_st {
 	struct kq		q[NUMKQ];
 	pthread_rwlock_t	stop_lock;
 	int			exit_flag;
+	/* the process that started the pregen threads */
+	pid_t			mainpid;
 };
 
 #ifdef WITH_OPENSSL3

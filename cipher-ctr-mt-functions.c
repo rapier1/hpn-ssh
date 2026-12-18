@@ -41,6 +41,7 @@
 
 #ifdef WITH_OPENSSL
 #include <string.h>
+#include <unistd.h>	/* getpid */
 #include <openssl/evp.h>
 #ifndef WITH_OPENSSL3
 /* compatibility with old or broken OpenSSL versions */
@@ -354,6 +355,20 @@ aes_mt_ctx_new(void)
 static void
 aes_mt_ctx_free(struct aes_mt_ctx_st *aes_mt_ctx)
 {
+	/* sshd forks a child for each session, and the child holds a copy
+	 * of this context. The pregen threads exist only in the process that
+	 * started them. In the child, joining them or destroying a condition
+	 * variable one of them waited on can block forever. So a child frees
+	 * only its copies of the EVP contexts and wipes the rest, as
+	 * chachapoly_free_mt does. */
+	if (aes_mt_ctx->state == (HAVE_KEY | HAVE_IV) &&
+	    aes_mt_ctx->mainpid != getpid()) {
+		for (int i = 0; i < SSH_CIPHER_THREADS; i++)
+			EVP_CIPHER_CTX_free(aes_mt_ctx->thread_evp[i]);
+		freezero(aes_mt_ctx, sizeof(*aes_mt_ctx));
+		return;
+	}
+
 	stop_and_join_pregen_threads(aes_mt_ctx);
 
 	pthread_rwlock_destroy(&aes_mt_ctx->tid_lock);
@@ -422,6 +437,8 @@ aes_mt_set_key_iv(struct aes_mt_ctx_st *aes_mt_ctx, const u_char *key,
 	aes_mt_ctx->qidx = 0;
 	aes_mt_ctx->ridx = 0;
 	aes_mt_ctx->struct_id = global_struct_id++;
+	/* the threads belong to this process, see aes_mt_ctx_free */
+	aes_mt_ctx->mainpid = getpid();
 
 	/* Start threads, with the stack size from STACK_SIZE */
 	pthread_attr_init(&attr);
