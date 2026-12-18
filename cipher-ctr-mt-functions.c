@@ -72,6 +72,18 @@
  * mynull is not on it. The threads ran on musl's default of about 128KB, so
  * 256KB leaves headroom. */
 #define STACK_SIZE (256 * 1024)
+
+/* Size of the mynull zeros. fill_keystream encrypts them this many bytes
+ * at a time, so the size sets the binary cost and the number of calls per
+ * refill, not the keystream. A queue must be a whole number of pieces.
+ * Note: before this we used a full queue size as the length avoiding the
+ * need to iterate multiple times to get a fullsized queue. This is a
+ * compromise value that lets use use a single const for mynull[] that
+ * doesn't impact memory or cpu utilization too much. */
+#define MYNULL_LEN (16 * 1024)
+#if (KQLEN * AES_BLOCK_SIZE) % MYNULL_LEN != 0
+#error "a keystream queue must be a whole number of MYNULL_LEN pieces"
+#endif
 /*-------------------- END TUNABLES --------------------*/
 
 /* globals */
@@ -79,12 +91,10 @@
 static long unsigned int global_struct_id = 0;
 
 /* Zeros the pregen threads encrypt to get the keystream, since zeros XOR
- * keystream is the keystream. Shared by all threads and only read. Not
- * const, so it goes in .bss instead of adding 512KB of zeros to the
- * binary. Making it const may be more secure. In read-only .rodata a
- * stray write would fault instead of silently changing every later
- * keystream. */
-static u_char mynull[KQLEN * AES_BLOCK_SIZE];
+ * keystream is the keystream. Shared by all threads and only read. const
+ * puts them in read-only .rodata, so a stray write faults instead of
+ * silently changing every later keystream. */
+static const u_char mynull[MYNULL_LEN];
 
 /* private functions */
 
@@ -175,6 +185,21 @@ stop_and_join_pregen_threads(struct aes_mt_ctx_st *aes_mt_ctx)
 	}
 }
 
+/* Fill one keystream queue by encrypting the mynull zeros MYNULL_LEN bytes
+ * at a time. CTR mode carries the counter from one call to the next, so
+ * the result is the same as one call over the whole queue. */
+static void
+fill_keystream(EVP_CIPHER_CTX *evp_ctx, u_char *out)
+{
+	int done, outlen;
+
+	for (done = 0; done < KQLEN * AES_BLOCK_SIZE; done += MYNULL_LEN) {
+		if (!EVP_EncryptUpdate(evp_ctx, out + done, &outlen, mynull,
+		    MYNULL_LEN))
+			fatal_f("EVP_EncryptUpdate failed");
+	}
+}
+
 /* The life of a pregen thread:
  *    Find empty keystream queues and fill them using their counter.
  *    When done, update counter for the next fill. */
@@ -186,7 +211,7 @@ thread_loop(void *job)
 	const EVP_CIPHER *type;
 	struct kq *q;
 	pthread_t first_tid;
-	int outlen, slot;
+	int slot;
 
 	/* get the thread id to see if this is the first one, and find this
 	 * thread's slot in tid[] */
@@ -231,13 +256,11 @@ thread_loop(void *job)
 			/* set the initial counter */
 			if (!EVP_EncryptInit_ex(evp_ctx, NULL, NULL, NULL, q->ctr))
 				fatal_f("EVP_EncryptInit_ex (ctr) failed");
-			/* encipher a queue-sized null string (mynull) with the key. This
-			 * returns the keystream because xoring the keystream
-			 * against null returns the keystream. Store that
-			 * in the appropriate queue */
-			if (!EVP_EncryptUpdate(evp_ctx, q->keys[0], &outlen,
-			    mynull, KQLEN * AES_BLOCK_SIZE))
-				fatal_f("EVP_EncryptUpdate failed");
+			/* encipher a queue's worth of zeros (mynull, in
+			 * pieces) with the key. This returns the keystream
+			 * because xoring the keystream against null returns
+			 * the keystream. Store that in the appropriate queue */
+			fill_keystream(evp_ctx, q->keys[0]);
 			/* Update the aes counter */
 			ssh_ctr_add(q->ctr, KQLEN * NUMKQ, AES_BLOCK_SIZE);
 			/* since this is the first thread set it to draining */
@@ -289,9 +312,7 @@ thread_loop(void *job)
 			fatal_f("EVP_EncryptInit_ex (ctr) failed");
 
 		/* see corresponding block above for useful comments */
-		if (!EVP_EncryptUpdate(evp_ctx, q->keys[0], &outlen, mynull,
-		    KQLEN * AES_BLOCK_SIZE))
-			fatal_f("EVP_EncryptUpdate failed");
+		fill_keystream(evp_ctx, q->keys[0]);
 
 		/* Re-lock, mark full and signal consumer */
 		pthread_mutex_lock(&q->lock);
