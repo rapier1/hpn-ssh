@@ -1,5 +1,6 @@
 /*
- * OpenSSH Multi-threaded AES-CTR Cipher Provider for OpenSSL 3
+ * OpenSSH Multi-threaded AES-CTR Cipher, as an OpenSSL 3 provider and as
+ * an OpenSSL 1.1 EVP cipher
  *
  * Author: Benjamin Bennett <ben@psc.edu>
  * Author: Mike Tasota <tasota@gmail.com>
@@ -38,10 +39,13 @@
 
 #include "includes.h"
 
-/* only for systems with OSSL 3 */
-#ifdef WITH_OPENSSL3
+#ifdef WITH_OPENSSL
 #include <string.h>
 #include <openssl/evp.h>
+#ifndef WITH_OPENSSL3
+/* compatibility with old or broken OpenSSL versions */
+#include "openbsd-compat/openssl-compat.h"
+#endif
 #include "xmalloc.h"
 #include "cipher-ctr-mt-functions.h"
 #include "log.h"
@@ -326,15 +330,11 @@ thread_loop(void *job)
 }
 
 
-/* Our version of the EVP functions
- * these are public as they are used by the provider */
+/* The core both front ends below share. */
 
-/* Allocate a cipher context for one AES key size and set up its locks.
- * This context is the provider-side cipher context: libcrypto keeps the
- * pointer newctx returns and passes it back to every other cipher callback.
- * keybits is 128, 192 or 256, and selects the cipher in thread_loop. */
-static void *
-aes_mt_newctx(void *provctx, int keybits)
+/* Allocate a cipher context and set up its locks. */
+static struct aes_mt_ctx_st *
+aes_mt_ctx_new(void)
 {
 	struct aes_mt_ctx_st *aes_mt_ctx;
 
@@ -346,40 +346,14 @@ aes_mt_newctx(void *provctx, int keybits)
 		pthread_mutex_init(&aes_mt_ctx->q[i].lock, NULL);
 		pthread_cond_init(&aes_mt_ctx->q[i].cond, NULL);
 	}
-	aes_mt_ctx->provctx = provctx;
-	aes_mt_ctx->keylen = keybits;
 	aes_mt_ctx->state = HAVE_NONE;
 	return aes_mt_ctx;
 }
 
-/* The newctx entry points. OSSL's newctx callback gets only the provider
- * context, so each key size needs its own function. */
-void *
-aes_mt_newctx_256(void *provctx)
-{
-	return aes_mt_newctx(provctx, 256);
-}
-
-void *
-aes_mt_newctx_192(void *provctx)
-{
-	return aes_mt_newctx(provctx, 192);
-}
-
-void *
-aes_mt_newctx_128(void *provctx)
-{
-	return aes_mt_newctx(provctx, 128);
-}
-
 /* Stop the pregen threads and free a cipher context. */
-void
-aes_mt_freectx(void *vctx)
+static void
+aes_mt_ctx_free(struct aes_mt_ctx_st *aes_mt_ctx)
 {
-	struct aes_mt_ctx_st *aes_mt_ctx = vctx;
-
-	if (aes_mt_ctx == NULL)
-		return;
 	stop_and_join_pregen_threads(aes_mt_ctx);
 
 	pthread_rwlock_destroy(&aes_mt_ctx->tid_lock);
@@ -391,28 +365,14 @@ aes_mt_freectx(void *vctx)
 	freezero(aes_mt_ctx, sizeof(*aes_mt_ctx));
 }
 
-/* The provider's encrypt and decrypt init. libcrypto may pass the key and
- * the IV in separate calls, so collect them in the context and start the
- * pregen threads once both are set. Returns 0 if a key or IV length does not
- * match the cipher. */
-int
-aes_mt_start_threads(void *vctx, const u_char *key, size_t keylen,
-    const u_char *iv, size_t ivlen, const OSSL_PARAM *ossl_params)
+/* Collect the key and the IV, which libcrypto may pass in separate calls,
+ * and start the pregen threads once both are set. The caller has checked
+ * keylen (bytes) and the IV length. */
+static void
+aes_mt_set_key_iv(struct aes_mt_ctx_st *aes_mt_ctx, const u_char *key,
+    size_t keylen, const u_char *iv)
 {
-	struct aes_mt_ctx_st *aes_mt_ctx = vctx;
 	pthread_attr_t attr;
-
-	if (aes_mt_ctx == NULL)
-		fatal("Missing AES MT context data!");
-	if (key != NULL && keylen * 8 != (size_t)aes_mt_ctx->keylen) {
-		error_f("key length %zu does not match the cipher's %d",
-		    keylen, aes_mt_ctx->keylen / 8);
-		return 0;
-	}
-	if (iv != NULL && ivlen != AES_BLOCK_SIZE) {
-		error_f("IV length %zu, expected %d", ivlen, AES_BLOCK_SIZE);
-		return 0;
-	}
 
 	/* we are initializing but the current structure already
 	 * has an IV and key so we want to kill the existing key data
@@ -433,6 +393,7 @@ aes_mt_start_threads(void *vctx, const u_char *key, size_t keylen,
 	if (key != NULL) {
 		/* keep a copy, so the threads never read the caller's buffer */
 		memcpy(aes_mt_ctx->key, key, keylen);
+		aes_mt_ctx->keylen = keylen * 8;
 		aes_mt_ctx->state |= HAVE_KEY;
 	}
 
@@ -443,73 +404,56 @@ aes_mt_start_threads(void *vctx, const u_char *key, size_t keylen,
 		aes_mt_ctx->state |= HAVE_IV;
 	}
 
-	if (aes_mt_ctx->state == (HAVE_KEY | HAVE_IV)) {
-		/* Reset the queues */
-		/* set the first key in the key queue to the current counter */
-		memcpy(aes_mt_ctx->q[0].ctr, aes_mt_ctx->aes_counter, AES_BLOCK_SIZE);
-		/* indicate that it needs to be initialized */
-		aes_mt_ctx->q[0].qstate = KQINIT;
-		/* for each of the remaining queues set the first counter to the
-		 * counter and then add the size of the queue to the counter */
-		for (int i = 1; i < NUMKQ; i++) {
-			memcpy(aes_mt_ctx->q[i].ctr, aes_mt_ctx->aes_counter, AES_BLOCK_SIZE);
-			ssh_ctr_add(aes_mt_ctx->q[i].ctr, i * KQLEN, AES_BLOCK_SIZE);
-			aes_mt_ctx->q[i].qstate = KQEMPTY;
-		}
-		aes_mt_ctx->qidx = 0;
-		aes_mt_ctx->ridx = 0;
-		aes_mt_ctx->struct_id = global_struct_id++;
+	if (aes_mt_ctx->state != (HAVE_KEY | HAVE_IV))
+		return;
 
-		/* Start threads, with the stack size from STACK_SIZE */
-		pthread_attr_init(&attr);
-		pthread_attr_setstacksize(&attr, STACK_SIZE);
-		for (int i = 0; i < SSH_CIPHER_THREADS; i++) {
-			pthread_rwlock_wrlock(&aes_mt_ctx->tid_lock);
-			if (pthread_create(&aes_mt_ctx->tid[i], &attr,
-			    thread_loop, aes_mt_ctx) != 0)
-				fatal_f("AES-CTR MT could not create thread");
-			debug_f("AES-CTR MT spawned a thread with id %lu (%lu, %d)",
-			    (u_long)aes_mt_ctx->tid[i], aes_mt_ctx->struct_id, i);
-			pthread_rwlock_unlock(&aes_mt_ctx->tid_lock);
-		}
-		pthread_attr_destroy(&attr);
-		pthread_mutex_lock(&aes_mt_ctx->q[0].lock);
-		/* wait for the first thread to fill queue 0 */
-		while (aes_mt_ctx->q[0].qstate == KQINIT)
-			pthread_cond_wait(&aes_mt_ctx->q[0].cond, &aes_mt_ctx->q[0].lock);
-		pthread_mutex_unlock(&aes_mt_ctx->q[0].lock);
+	/* Reset the queues */
+	/* set the first key in the key queue to the current counter */
+	memcpy(aes_mt_ctx->q[0].ctr, aes_mt_ctx->aes_counter, AES_BLOCK_SIZE);
+	/* indicate that it needs to be initialized */
+	aes_mt_ctx->q[0].qstate = KQINIT;
+	/* for each of the remaining queues set the first counter to the
+	 * counter and then add the size of the queue to the counter */
+	for (int i = 1; i < NUMKQ; i++) {
+		memcpy(aes_mt_ctx->q[i].ctr, aes_mt_ctx->aes_counter, AES_BLOCK_SIZE);
+		ssh_ctr_add(aes_mt_ctx->q[i].ctr, i * KQLEN, AES_BLOCK_SIZE);
+		aes_mt_ctx->q[i].qstate = KQEMPTY;
 	}
-	return 1;
+	aes_mt_ctx->qidx = 0;
+	aes_mt_ctx->ridx = 0;
+	aes_mt_ctx->struct_id = global_struct_id++;
+
+	/* Start threads, with the stack size from STACK_SIZE */
+	pthread_attr_init(&attr);
+	pthread_attr_setstacksize(&attr, STACK_SIZE);
+	for (int i = 0; i < SSH_CIPHER_THREADS; i++) {
+		pthread_rwlock_wrlock(&aes_mt_ctx->tid_lock);
+		if (pthread_create(&aes_mt_ctx->tid[i], &attr,
+		    thread_loop, aes_mt_ctx) != 0)
+			fatal_f("AES-CTR MT could not create thread");
+		debug_f("AES-CTR MT spawned a thread with id %lu (%lu, %d)",
+		    (u_long)aes_mt_ctx->tid[i], aes_mt_ctx->struct_id, i);
+		pthread_rwlock_unlock(&aes_mt_ctx->tid_lock);
+	}
+	pthread_attr_destroy(&attr);
+	pthread_mutex_lock(&aes_mt_ctx->q[0].lock);
+	/* wait for the first thread to fill queue 0 */
+	while (aes_mt_ctx->q[0].qstate == KQINIT)
+		pthread_cond_wait(&aes_mt_ctx->q[0].cond, &aes_mt_ctx->q[0].lock);
+	pthread_mutex_unlock(&aes_mt_ctx->q[0].lock);
 }
 
-/* The provider's cipher_update, the counterpart of ssh_aes_ctr in
- * cipher-ctr-mt.c. XOR the input with the keystream the pregen threads
- * queued, and hand each drained queue back to them. */
-int
-aes_mt_do_cipher(void *vctx, u_char *dest, size_t *destlen, size_t destsize,
+/* XOR the input with the keystream the pregen threads queued, and hand
+ * each drained queue back to them. len must be a whole number of AES
+ * blocks: ridx counts whole keystream blocks and keeps no partial-block
+ * offset. */
+static void
+aes_mt_crypt(struct aes_mt_ctx_st *aes_mt_ctx, u_char *dest,
     const u_char *src, size_t len)
 {
-	struct aes_mt_ctx_st *aes_mt_ctx;
 	struct kq *q;
 	size_t n;
 	int ridx;
-
-	/* CTR output length equals input length; report it per the OSSL
-	 * update/cipher contract. Current callers on the EVP_Cipher path
-	 * ignore the count, but the contract requires *destlen to be set. */
-	if (destlen != NULL)
-		*destlen = len;
-
-	if (len == 0)
-		return 1;
-
-	/* ridx counts whole keystream blocks and keeps no partial-block
-	 * offset, so refuse anything else rather than run past the buffers */
-	if (len % AES_BLOCK_SIZE != 0 || destsize < len)
-		return 0;
-
-	if ((aes_mt_ctx = vctx) == NULL)
-		return 0;
 
 	q = &aes_mt_ctx->q[aes_mt_ctx->qidx];
 	ridx = aes_mt_ctx->ridx;
@@ -547,7 +491,201 @@ aes_mt_do_cipher(void *vctx, u_char *dest, size_t *destlen, size_t destsize,
 		}
 	}
 	aes_mt_ctx->ridx = ridx;
+}
+
+#ifdef WITH_OPENSSL3
+/* The OpenSSL 3 provider front end. The dispatch table in
+ * cipher-ctr-mt-provider.c calls these. */
+
+/* Allocate a cipher context for one AES key size. This context is the
+ * provider-side cipher context: libcrypto keeps the pointer newctx returns
+ * and passes it back to every other cipher callback. keybits is 128, 192 or
+ * 256, and selects the cipher in thread_loop. */
+static void *
+aes_mt_newctx(void *provctx, int keybits)
+{
+	struct aes_mt_ctx_st *aes_mt_ctx;
+
+	aes_mt_ctx = aes_mt_ctx_new();
+	aes_mt_ctx->provctx = provctx;
+	aes_mt_ctx->keylen = keybits;
+	return aes_mt_ctx;
+}
+
+/* The newctx entry points. OSSL's newctx callback gets only the provider
+ * context, so each key size needs its own function. */
+void *
+aes_mt_newctx_256(void *provctx)
+{
+	return aes_mt_newctx(provctx, 256);
+}
+
+void *
+aes_mt_newctx_192(void *provctx)
+{
+	return aes_mt_newctx(provctx, 192);
+}
+
+void *
+aes_mt_newctx_128(void *provctx)
+{
+	return aes_mt_newctx(provctx, 128);
+}
+
+/* Stop the pregen threads and free a cipher context. */
+void
+aes_mt_freectx(void *vctx)
+{
+	if (vctx != NULL)
+		aes_mt_ctx_free(vctx);
+}
+
+/* The provider's encrypt and decrypt init. libcrypto may pass the key and
+ * the IV in separate calls. Returns 0 if a key or IV length does not match
+ * the cipher. */
+int
+aes_mt_start_threads(void *vctx, const u_char *key, size_t keylen,
+    const u_char *iv, size_t ivlen, const OSSL_PARAM *ossl_params)
+{
+	struct aes_mt_ctx_st *aes_mt_ctx = vctx;
+
+	if (aes_mt_ctx == NULL)
+		fatal("Missing AES MT context data!");
+	if (key != NULL && keylen * 8 != (size_t)aes_mt_ctx->keylen) {
+		error_f("key length %zu does not match the cipher's %d",
+		    keylen, aes_mt_ctx->keylen / 8);
+		return 0;
+	}
+	if (iv != NULL && ivlen != AES_BLOCK_SIZE) {
+		error_f("IV length %zu, expected %d", ivlen, AES_BLOCK_SIZE);
+		return 0;
+	}
+	aes_mt_set_key_iv(aes_mt_ctx, key, keylen, iv);
 	return 1;
 }
 
-#endif /*WITH_OPENSSL3*/
+/* The provider's cipher_update. */
+int
+aes_mt_do_cipher(void *vctx, u_char *dest, size_t *destlen, size_t destsize,
+    const u_char *src, size_t len)
+{
+	/* CTR output length equals input length; report it per the OSSL
+	 * update/cipher contract. Current callers on the EVP_Cipher path
+	 * ignore the count, but the contract requires *destlen to be set. */
+	if (destlen != NULL)
+		*destlen = len;
+
+	if (len == 0)
+		return 1;
+
+	/* refuse a partial block rather than run past the buffers */
+	if (len % AES_BLOCK_SIZE != 0 || destsize < len)
+		return 0;
+
+	if (vctx == NULL)
+		return 0;
+
+	aes_mt_crypt(vctx, dest, src, len);
+	return 1;
+}
+
+#else /* WITH_OPENSSL3 */
+/* The OpenSSL 1.1 front end: an EVP_CIPHER built from callbacks, which
+ * cipher.c gets from evp_aes_ctr_mt. */
+
+/* The cipher's init callback. libcrypto may pass the key and the IV in
+ * separate calls. The first call allocates the context. Returns 0 if the
+ * key length is not an AES key length. */
+static int
+ssh_aes_ctr_init(EVP_CIPHER_CTX *ctx, const u_char *key, const u_char *iv,
+    int enc)
+{
+	struct aes_mt_ctx_st *c;
+	int keylen;
+
+	/* set up the initial state of c (our cipher stream struct) */
+	if ((c = EVP_CIPHER_CTX_get_app_data(ctx)) == NULL) {
+		c = aes_mt_ctx_new();
+		/* attach our struct to the context */
+		EVP_CIPHER_CTX_set_app_data(ctx, c);
+	}
+
+	/* The key length comes from the EVP context, in bytes. Refuse
+	 * anything but an AES key size before stopping any threads. The
+	 * copy in aes_mt_set_key_iv must fit c->key, and thread_loop picks
+	 * the cipher by it. The IV length is fixed at AES_BLOCK_SIZE by
+	 * evp_aes_ctr_mt. */
+	keylen = EVP_CIPHER_CTX_key_length(ctx);
+	if (key != NULL && keylen != 16 && keylen != 24 && keylen != 32) {
+		error_f("key length %d is not an AES key length", keylen);
+		return 0;
+	}
+	aes_mt_set_key_iv(c, key, keylen, iv);
+	return 1;
+}
+
+/* The cipher's do_cipher callback. */
+static int
+ssh_aes_ctr(EVP_CIPHER_CTX *ctx, u_char *dest, const u_char *src,
+    size_t len)
+{
+	struct aes_mt_ctx_st *c;
+
+	if (len == 0)
+		return 1;
+
+	/* refuse a partial block rather than run past the buffers */
+	if (len % AES_BLOCK_SIZE != 0)
+		return 0;
+
+	if ((c = EVP_CIPHER_CTX_get_app_data(ctx)) == NULL)
+		return 0;
+
+	aes_mt_crypt(c, dest, src, len);
+	return 1;
+}
+
+/* The cipher's cleanup callback. Stop the pregen threads and free the
+ * context. */
+static int
+ssh_aes_ctr_cleanup(EVP_CIPHER_CTX *ctx)
+{
+	struct aes_mt_ctx_st *c;
+
+	if ((c = EVP_CIPHER_CTX_get_app_data(ctx)) != NULL) {
+		aes_mt_ctx_free(c);
+		EVP_CIPHER_CTX_set_app_data(ctx, NULL);
+	}
+	return 1;
+}
+
+/* Build the AES-CTR-MT EVP_CIPHER once and return it. This is Markus
+ * Friedl's evp_aes_128_ctr from the original OpenSSH cipher-ctr.c, with the
+ * multithreaded callbacks. */
+const EVP_CIPHER *
+evp_aes_ctr_mt(void)
+{
+	static EVP_CIPHER *aes_ctr;
+
+	if (aes_ctr != NULL)
+		return aes_ctr;
+	aes_ctr = EVP_CIPHER_meth_new(NID_undef, 16/*block*/, 16/*key*/);
+	if (aes_ctr == NULL) {
+		error_f("EVP_CIPHER_meth_new failed");
+		return NULL;
+	}
+	EVP_CIPHER_meth_set_iv_length(aes_ctr, AES_BLOCK_SIZE);
+	EVP_CIPHER_meth_set_init(aes_ctr, ssh_aes_ctr_init);
+	EVP_CIPHER_meth_set_cleanup(aes_ctr, ssh_aes_ctr_cleanup);
+	EVP_CIPHER_meth_set_do_cipher(aes_ctr, ssh_aes_ctr);
+#  ifndef SSH_OLD_EVP
+	EVP_CIPHER_meth_set_flags(aes_ctr, EVP_CIPH_CBC_MODE
+				      | EVP_CIPH_VARIABLE_LENGTH
+				      | EVP_CIPH_ALWAYS_CALL_INIT
+				      | EVP_CIPH_CUSTOM_IV);
+#  endif /*SSH_OLD_EVP*/
+	return aes_ctr;
+}
+#endif /* WITH_OPENSSL3 */
+
+#endif /* WITH_OPENSSL */

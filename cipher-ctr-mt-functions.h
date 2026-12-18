@@ -1,5 +1,6 @@
 /*
- * OpenSSH Multi-threaded AES-CTR Cipher Provider for OpenSSL 3
+ * OpenSSH Multi-threaded AES-CTR Cipher, as an OpenSSL 3 provider and as
+ * an OpenSSL 1.1 EVP cipher
  *
  * Author: Benjamin Bennett <ben@psc.edu>
  * Author: Mike Tasota <tasota@gmail.com>
@@ -45,8 +46,7 @@
 #include <pthread.h>
 #include "cipher-aesctr.h"
 
-/* only for systems with OSSL 3 */
-#ifdef WITH_OPENSSL3
+#ifdef WITH_OPENSSL
 
 /*-------------------- TUNABLES --------------------*/
 /* Fixed keystream producer-thread count and queue count. Testing on loopback
@@ -55,7 +55,7 @@
  * can reach, so this is a compile-time constant, not a runtime knob. NUMKQ
  * must stay >= 2: the consumer drains one queue while a producer fills the
  * next (numkq = threads + 1). The queue hand-off in thread_loop and
- * aes_mt_do_cipher assumes one producer thread. More than one would need a
+ * aes_mt_crypt assumes one producer thread. More than one would need a
  * new queue model. */
 #define SSH_CIPHER_THREADS 1
 #define NUMKQ              (SSH_CIPHER_THREADS + 1)
@@ -85,11 +85,13 @@ enum {
 
 /* structs */
 
+#ifdef WITH_OPENSSL3
 /* provider struct */
 struct provider_ctx_st {
 	const OSSL_CORE_HANDLE	       *core_handle;
 	struct proverr_functions_st    *proverr_handle;
 };
+#endif /* WITH_OPENSSL3 */
 
 /* Keystream Queue struct */
 struct kq {
@@ -104,7 +106,7 @@ struct kq {
 
 /* AES MT context struct */
 struct aes_mt_ctx_st {
-	struct provider_ctx_st *provctx;
+	struct provider_ctx_st *provctx;	/* OpenSSL 3 provider only */
 	long unsigned int	struct_id;
 	int			keylen;	/* bits */
 	int			state;
@@ -121,6 +123,8 @@ struct aes_mt_ctx_st {
 	int			exit_flag;
 };
 
+#ifdef WITH_OPENSSL3
+/* the OpenSSL 3 provider front end, for cipher-ctr-mt-provider.c */
 int aes_mt_do_cipher(void *, u_char *, size_t *, size_t, const u_char *,
     size_t);
 int aes_mt_start_threads(void *, const u_char *, size_t, const u_char *,
@@ -129,6 +133,10 @@ void aes_mt_freectx(void *);
 void *aes_mt_newctx_256(void *);
 void *aes_mt_newctx_192(void *);
 void *aes_mt_newctx_128(void *);
-
+#else
+/* the OpenSSL 1.1 front end, for cipher.c */
+const EVP_CIPHER *evp_aes_ctr_mt(void);
 #endif /* WITH_OPENSSL3 */
+
+#endif /* WITH_OPENSSL */
 #endif /* CTR_MT_FUNCS */

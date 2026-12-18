@@ -387,7 +387,7 @@ cipher_init(struct sshcipher_ctx **ccp, const struct sshcipher *cipher,
 	 * if we are using the ctr cipher and we are post-auth then
 	 * start the threaded cipher. If OSSL supports providers (OSSL 3.0+) then
 	 * we load our hpnssh provider. If it doesn't (OSSL <= 1.1) then we use the
-	 * _meth_new process found in cipher-ctr-mt.c */
+	 * _meth_new process found in cipher-ctr-mt-functions.c */
 	if (strstr(cc->cipher->name, "ctr") && enable_threads) {
 #ifdef WITH_OPENSSL3
 		/* HPN: OpenSSL 3 uses providers. The provider and the three
@@ -431,7 +431,7 @@ cipher_init(struct sshcipher_ctx **ccp, const struct sshcipher *cipher,
 			debug("Loaded aes_ctr_mt");
 		}
 #else
-		type = (*evp_aes_ctr_mt)(); /* see cipher-ctr-mt.c */
+		type = (*evp_aes_ctr_mt)(); /* see cipher-ctr-mt-functions.c */
 #endif /* WITH_OPENSSL3 */
 	} /* if (strstr()) */
 	if (EVP_CipherInit(cc->evp, type, NULL, (u_char *)iv,
@@ -596,7 +596,7 @@ cipher_free(struct sshcipher_ctx *cc)
 	EVP_CIPHER_CTX_free(cc->evp);
 	cc->evp = NULL;
 	/* HPN: the aes_ctr_mt EVP_CIPHER lives for the whole process, in
-	 * evp_aes_ctr_mt (cipher-ctr-mt.c) under OpenSSL 1.1 and in
+	 * evp_aes_ctr_mt (cipher-ctr-mt-functions.c) under OpenSSL 1.1 and in
 	 * cipher_init under OpenSSL 3, so it is not freed here. */
 #endif
 	freezero(cc, sizeof(*cc));
