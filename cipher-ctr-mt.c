@@ -112,6 +112,13 @@
 #if defined(__SIZEOF_INT128__)
 # define CIPHER_INT128_OK
 #endif
+
+/* Pregen thread stack size. glibc's default thread stack is the process
+ * stack limit, so without this a large ulimit -s makes every pregen thread
+ * reserve that much address space. thread_loop needs little stack now that
+ * mynull is not on it. The threads ran on musl's default of about 128KB, so
+ * 256KB leaves headroom. */
+#define STACK_SIZE (256 * 1024)
 /*-------------------- END TUNABLES --------------------*/
 
 #define HAVE_NONE       0
@@ -166,6 +173,14 @@ struct ssh_aes_ctr_ctx_mt
 /* globals */
 /* how we increment the id the structs we create */
 long unsigned int global_struct_id = 0;
+
+/* Zeros the pregen threads encrypt to get the keystream, since zeros XOR
+ * keystream is the keystream. Shared by all threads and only read. Not
+ * const, so it goes in .bss instead of adding 512KB of zeros to the
+ * binary. Making it const may be more secure. In read-only .rodata a
+ * stray write would fault instead of silently changing every later
+ * keystream. */
+static u_char mynull[KQLEN * AES_BLOCK_SIZE];
 
 /*
  * Add num to counter 'ctr'
@@ -281,8 +296,6 @@ thread_loop(void *x)
 	int qidx;
 	pthread_t first_tid;
 	int outlen, slot;
-	u_char mynull[KQLEN * AES_BLOCK_SIZE];
-	memset(&mynull, 0, KQLEN * AES_BLOCK_SIZE);
 
 	/* get the thread id to see if this is the first one, and find this
 	 * thread's slot in tid[] */
@@ -595,7 +608,6 @@ ssh_aes_ctr_init(EVP_CIPHER_CTX *ctx, const u_char *key, const u_char *iv,
 
 
 		/* Start threads */
-#define STACK_SIZE (1024 * 1024)
 		pthread_attr_t attr;
 		pthread_attr_init(&attr);
 		pthread_attr_setstacksize(&attr, STACK_SIZE);

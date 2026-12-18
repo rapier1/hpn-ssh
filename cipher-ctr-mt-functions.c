@@ -66,17 +66,25 @@
 /* SSH_CIPHER_THREADS (producer threads) and NUMKQ (keystream queues) are
  * compile-time constants defined in cipher-ctr-mt-functions.h. */
 
-/* Pregen thread stack size. Make sure we have enough stack space (under
- * alpine) and aren't using more than we need (linux). thread_loop keeps the
- * 512KB mynull buffer on its stack, so the stack must be larger than that: a
- * 512KB stack crashes and 576KB works. 1024KB gives us a little headroom if
- * we need it. */
-#define STACK_SIZE (1024 * 1024)
+/* Pregen thread stack size. glibc's default thread stack is the process
+ * stack limit, so without this a large ulimit -s makes every pregen thread
+ * reserve that much address space. thread_loop needs little stack now that
+ * mynull is not on it. The threads ran on musl's default of about 128KB, so
+ * 256KB leaves headroom. */
+#define STACK_SIZE (256 * 1024)
 /*-------------------- END TUNABLES --------------------*/
 
 /* globals */
 /* how we increment the id of the structs we create */
 static long unsigned int global_struct_id = 0;
+
+/* Zeros the pregen threads encrypt to get the keystream, since zeros XOR
+ * keystream is the keystream. Shared by all threads and only read. Not
+ * const, so it goes in .bss instead of adding 512KB of zeros to the
+ * binary. Making it const may be more secure. In read-only .rodata a
+ * stray write would fault instead of silently changing every later
+ * keystream. */
+static u_char mynull[KQLEN * AES_BLOCK_SIZE];
 
 /* private functions */
 
@@ -179,8 +187,6 @@ thread_loop(void *job)
 	struct kq *q;
 	pthread_t first_tid;
 	int outlen, slot;
-	u_char mynull[KQLEN * AES_BLOCK_SIZE];
-	memset(&mynull, 0, KQLEN * AES_BLOCK_SIZE);
 
 	/* get the thread id to see if this is the first one, and find this
 	 * thread's slot in tid[] */

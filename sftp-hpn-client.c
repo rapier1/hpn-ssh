@@ -43,6 +43,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "xmalloc.h"
 #include "log.h"
@@ -326,10 +327,14 @@ sftp_conn_watchdog_pause_until_ms(struct sftp_conn *conn)
 u_int
 sftp_hpn_request_ceiling(u_int num_requests, u_int msgsize)
 {
+	u_int requests;
+
 	if (num_requests != 0)
 		return num_requests;
-	return MINIMUM(howmany(SFTP_HPN_WINDOW_TARGET, MAXIMUM(msgsize, 1)),
-	    SFTP_HPN_MAX_REQUESTS);
+	/* round up, so the messages cover the whole window */
+	msgsize = MAXIMUM(msgsize, 1);
+	requests = (SFTP_HPN_WINDOW_TARGET + msgsize - 1) / msgsize;
+	return MINIMUM(requests, SFTP_HPN_MAX_REQUESTS);
 }
 
 /* Seed the controller for a new connection: cap is num_requests, the -R
